@@ -48,6 +48,7 @@ Optional macros (before the implementation include):
 #define ALICE_H
 
 #define ALICE_HAS_TEXT_INPUT 1
+#define ALICE_HAS_CLIPBOARD 1
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -219,6 +220,11 @@ ALICE_API void alice_start_text_input(alice_window *window);
 ALICE_API void alice_stop_text_input(alice_window *window);
 ALICE_API bool alice_is_text_input_active(const alice_window *window);
 ALICE_API void alice_set_text_input_rect(alice_window *window, int x, int y, int width, int height);
+
+//// clipboard
+
+ALICE_API bool alice_set_clipboard(alice_window *window, const char *text);
+ALICE_API const char *alice_get_clipboard(alice_window *window);
 
 //// event
 
@@ -481,6 +487,9 @@ struct alice_window {
     bool            ime_composing;
     int             text_rect_x, text_rect_y, text_rect_w, text_rect_h;
 
+    char           *clipboard_text;
+    char           *clipboard_read;
+
     // backend specific
 #if defined(ALICE_BACKEND_WIN32)
     HWND            hwnd;
@@ -523,6 +532,7 @@ struct alice_window {
     int             channel_shift[3];
 
     Atom            net_wm_state, net_wm_fullscreen, net_wm_name, net_wm_icon_name, utf8_string;
+    Atom            clipboard_atom, clipboard_targets, clipboard_text_atom, clipboard_incr, clipboard_property;
     int             windowed_width, windowed_height;
     Cursor          cursors[ALICE_CURSOR_COUNT];
     Cursor          blank_cursor;
@@ -564,6 +574,9 @@ static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixe
 
 static void alice_backend_text_input(alice_window *window, bool active);
 static void alice_backend_text_rect(alice_window *window);
+
+static bool alice_backend_clipboard_set(alice_window *window, const char *text);
+static char *alice_backend_clipboard_get(alice_window *window);
 
 static void alice_update_viewport(alice_window *window);
 
@@ -1050,6 +1063,17 @@ static bool alice_backend_apply_cursor(alice_window *window) { (void)window; ret
 static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y) { (void)window; (void)pixel_x; (void)pixel_y; return true; }
 static void alice_backend_text_input(alice_window *window, bool active) { (void)window; (void)active; }
 static void alice_backend_text_rect(alice_window *window) { (void)window; }
+static bool alice_backend_clipboard_set(alice_window *window, const char *text) {
+    char *copy = alice_copy_string(text);
+    if (!copy)
+        return false;
+    ALICE_FREE(window->clipboard_text);
+    window->clipboard_text = copy;
+    return true;
+}
+static char *alice_backend_clipboard_get(alice_window *window) {
+    return window->clipboard_text ? alice_copy_string(window->clipboard_text) : NULL;
+}
 
 #elif defined(ALICE_BACKEND_WIN32)
 
@@ -1713,6 +1737,111 @@ static void alice_backend_pump(alice_window *window) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+}
+
+static bool alice_win_open_clipboard(alice_window *window) {
+    int attempt;
+
+    for (attempt = 0; attempt < 10; ++attempt) {
+        if (OpenClipboard(window->hwnd))
+            return true;
+        Sleep(2);
+    }
+    return false;
+}
+
+static bool alice_backend_clipboard_set(alice_window *window, const char *text) {
+    size_t length = strlen(text), extra = 0, index;
+    char *converted, *out;
+    wchar_t *locked;
+    HGLOBAL memory;
+    bool ok = false;
+    int count;
+
+    if (!window->hwnd || length >= (size_t)INT_MAX / 2u)
+        return false;
+
+    for (index = 0; index < length; ++index) {
+        if (text[index] == '\n'
+        &&  (index == 0 || text[index - 1] != '\r')
+        ) ++extra;
+    }
+    converted = (char *)ALICE_MALLOC(length + extra + 1u);
+    if (!converted)
+        return false;
+    out = converted;
+    for (index = 0; index < length; ++index) {
+        if (text[index] == '\n' && (index == 0 || text[index - 1] != '\r'))
+            *out++ = '\r';
+        *out++ = text[index];
+    }
+    *out = '\0';
+
+    count = MultiByteToWideChar(CP_UTF8, 0, converted, -1, NULL, 0);
+    memory = count > 0 ? GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)count * sizeof(wchar_t)) : NULL;
+    if (memory) {
+        locked = (wchar_t *)GlobalLock(memory);
+        if (locked) {
+            bool wide_ok = MultiByteToWideChar(CP_UTF8, 0, converted, -1, locked, count) > 0;
+            GlobalUnlock(memory);
+
+            if (wide_ok && alice_win_open_clipboard(window)) {
+                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory)) {
+                    ok = true;
+                    memory = NULL;
+                }
+                CloseClipboard();
+            }
+        }
+        if (memory)
+            GlobalFree(memory);
+    }
+    ALICE_FREE(converted);
+    return ok;
+}
+
+static char *alice_backend_clipboard_get(alice_window *window) {
+    char *result = NULL;
+    HANDLE handle;
+    const wchar_t *wide;
+
+    if (!window->hwnd
+    ||  !IsClipboardFormatAvailable(CF_UNICODETEXT)
+    ||  !alice_win_open_clipboard(window)
+    )   return NULL;
+
+    handle = GetClipboardData(CF_UNICODETEXT);
+    wide = handle ? (const wchar_t *)GlobalLock(handle) : NULL;
+    if (wide) {
+        size_t limit = (size_t)GlobalSize(handle) / sizeof(wchar_t), units = 0;
+        int size = 0;
+
+        while (units < limit && wide[units])
+            ++units;
+
+        if (units > 0 && units <= (size_t)INT_MAX)
+            size = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, NULL, 0, NULL, NULL);
+
+        if (size > 0) {
+            result = (char *)ALICE_MALLOC((size_t)size + 1u);
+            if (result && WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, result, size, NULL, NULL) > 0) {
+                char *in = result, *out = result;
+                result[size] = '\0';
+                for (; *in; ++in) {
+                    if (*in == '\r' && in[1] == '\n')
+                        continue;
+                    *out++ = *in;
+                }
+                *out = '\0';
+            } else {
+                ALICE_FREE(result);
+                result = NULL;
+            }
+        }
+        GlobalUnlock(handle);
+    }
+    CloseClipboard();
+    return result;
 }
 
 static void alice_backend_present(alice_window *window) {
@@ -2789,6 +2918,11 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     window->net_wm_name       = XInternAtom(window->display, "_NET_WM_NAME", False);
     window->net_wm_icon_name  = XInternAtom(window->display, "_NET_WM_ICON_NAME", False);
     window->utf8_string       = XInternAtom(window->display, "UTF8_STRING", False);
+    window->clipboard_atom      = XInternAtom(window->display, "CLIPBOARD", False);
+    window->clipboard_targets   = XInternAtom(window->display, "TARGETS", False);
+    window->clipboard_text_atom = XInternAtom(window->display, "TEXT", False);
+    window->clipboard_incr      = XInternAtom(window->display, "INCR", False);
+    window->clipboard_property  = XInternAtom(window->display, "ALICE_CLIPBOARD", False);
     alice_x_apply_title(window, title);
     window->event_mask = events;
     XSelectInput(window->display, window->window, events);
@@ -2833,6 +2967,287 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     XMapWindow(window->display, window->window);
     XFlush(window->display);
     return true;
+}
+
+#define ALICE_X_CLIPBOARD_TIMEOUT_MS 1000u
+
+static char *alice_x_latin1_to_utf8(const char *text, size_t length) {
+    char *out;
+    size_t index, used = 0;
+
+    if (length > SIZE_MAX / 2u - 1u)
+        return NULL;
+    out = (char *)ALICE_MALLOC(length * 2u + 1u);
+    if (!out)
+        return NULL;
+    for (index = 0; index < length; ++index) {
+        unsigned char c = (unsigned char)text[index];
+        if (c < 0x80u) {
+            out[used++] = (char)c;
+        } else {
+            out[used++] = (char)(0xC0u | (c >> 6));
+            out[used++] = (char)(0x80u | (c & 0x3Fu));
+        }
+    }
+    out[used] = '\0';
+    return out;
+}
+
+static char *alice_x_utf8_to_latin1(const char *text, size_t *out_length) {
+    size_t length = strlen(text), index = 0, used = 0;
+    char *out = (char *)ALICE_MALLOC(length + 1u);
+
+    if (!out)
+        return NULL;
+    while (index < length) {
+        unsigned char c = (unsigned char)text[index++];
+        uint32_t codepoint = c;
+        int more = 0;
+
+        if      (c >= 0xF0u && c < 0xF8u) { codepoint = c & 0x07u; more = 3; }
+        else if (c >= 0xE0u)              { codepoint = c & 0x0Fu; more = 2; }
+        else if (c >= 0xC0u)              { codepoint = c & 0x1Fu; more = 1; }
+        else if (c >= 0x80u)              { codepoint = 0xFFFFFFFFu; }
+
+        for (; more > 0; --more) {
+            if (index >= length || ((unsigned char)text[index] & 0xC0u) != 0x80u) {
+                codepoint = 0xFFFFFFFFu;
+                break;
+            }
+            codepoint = (codepoint << 6) | ((unsigned char)text[index++] & 0x3Fu);
+        }
+        out[used++] = codepoint < 256u ? (char)codepoint : '?';
+    }
+    *out_length = used;
+    return out;
+}
+
+static void alice_x_clipboard_request(alice_window *window, const XSelectionRequestEvent *request) {
+    XSelectionEvent reply;
+    Atom property = request->property ? request->property : request->target;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.type      = SelectionNotify;
+    reply.display   = request->display;
+    reply.requestor = request->requestor;
+    reply.selection = request->selection;
+    reply.target    = request->target;
+    reply.property  = None;
+    reply.time      = request->time;
+
+    if (request->selection == window->clipboard_atom && window->clipboard_text) {
+        if (request->target == window->clipboard_targets) {
+            Atom targets[4];
+            targets[0] = window->clipboard_targets;
+            targets[1] = window->utf8_string;
+            targets[2] = XA_STRING;
+            targets[3] = window->clipboard_text_atom;
+            XChangeProperty(
+                window->display, request->requestor, property, XA_ATOM, 32,
+                PropModeReplace, (unsigned char *)targets, 4
+            );
+            reply.property = property;
+        } else if (request->target == window->utf8_string || request->target == window->clipboard_text_atom) {
+            XChangeProperty(
+                window->display, request->requestor, property, window->utf8_string, 8,
+                PropModeReplace, (const unsigned char *)window->clipboard_text,
+                (int)strlen(window->clipboard_text)
+            );
+            reply.property = property;
+        } else if (request->target == XA_STRING) {
+            size_t length = 0;
+            char *latin1 = alice_x_utf8_to_latin1(window->clipboard_text, &length);
+            if (latin1) {
+                XChangeProperty(
+                    window->display, request->requestor, property, XA_STRING, 8,
+                    PropModeReplace, (const unsigned char *)latin1, (int)length
+                );
+                ALICE_FREE(latin1);
+                reply.property = property;
+            }
+        }
+    }
+
+    XSendEvent(window->display, request->requestor, False, NoEventMask, (XEvent *)&reply);
+    XFlush(window->display);
+}
+
+static Bool alice_x_clipboard_notify_pred(Display *display, XEvent *event, XPointer arg) {
+    const alice_window *window = (const alice_window *)arg;
+    (void)display;
+
+    return event->type == SelectionNotify
+        && event->xselection.requestor == window->window
+        && event->xselection.selection == window->clipboard_atom;
+}
+
+static Bool alice_x_clipboard_chunk_pred(Display *display, XEvent *event, XPointer arg) {
+    const alice_window *window = (const alice_window *)arg;
+    (void)display;
+    return event->type == PropertyNotify
+        && event->xproperty.window == window->window
+        && event->xproperty.atom   == window->clipboard_property
+        && event->xproperty.state  == PropertyNewValue;
+}
+
+static bool alice_x_clipboard_wait(alice_window *window, Bool (*predicate)(Display *, XEvent *, XPointer), XEvent *event) {
+    uint64_t deadline = alice_time() + ALICE_X_CLIPBOARD_TIMEOUT_MS;
+
+    for (;;) {
+        if (XCheckIfEvent(window->display, event, predicate, (XPointer)window))
+            return true;
+        if (alice_time() >= deadline)
+            return false;
+        alice_sleep(1);
+    }
+}
+
+static char *alice_x_clipboard_read_property(alice_window *window, Atom *type, size_t *length) {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char *data = NULL;
+    char *copy = NULL;
+
+    *length = 0;
+    *type = None;
+    if (XGetWindowProperty(
+            window->display, window->window, window->clipboard_property,
+            0, LONG_MAX, True, AnyPropertyType,
+            &actual_type, &actual_format, &count, &remaining, &data
+        ) != Success
+    )   return NULL;
+
+    *type = actual_type;
+    if (data && actual_format == 8) {
+        copy = (char *)ALICE_MALLOC((size_t)count + 1u);
+        if (copy) {
+            memcpy(copy, data, (size_t)count);
+            copy[count] = '\0';
+            *length = (size_t)count;
+        }
+    }
+    if (data)
+        XFree(data);
+    return copy;
+}
+
+static char *alice_x_clipboard_fetch(alice_window *window, Atom target, size_t *length) {
+    XEvent event;
+    Atom type = None;
+    char *data, *result = NULL;
+    size_t used = 0, capacity = 0;
+
+    *length = 0;
+    XDeleteProperty(window->display, window->window, window->clipboard_property);
+    XConvertSelection(
+        window->display, window->clipboard_atom, target,
+        window->clipboard_property, window->window, CurrentTime
+    );
+    XFlush(window->display);
+
+    if (!alice_x_clipboard_wait(window, alice_x_clipboard_notify_pred, &event)
+    ||  event.xselection.property == None
+    )   return NULL;
+
+    data = alice_x_clipboard_read_property(window, &type, length);
+    if (type != window->clipboard_incr)
+        return data;
+
+    for (;;) {
+        size_t chunk_length;
+        char *chunk;
+
+        if (!alice_x_clipboard_wait(window, alice_x_clipboard_chunk_pred, &event))
+            break;
+        chunk = alice_x_clipboard_read_property(window, &type, &chunk_length);
+        if (!chunk) {
+            if (type == None)
+                continue;
+            break;
+        }
+        if (chunk_length == 0) {
+            ALICE_FREE(chunk);
+            if (!result)
+                result = (char *)ALICE_CALLOC(1u, 1u);
+            *length = used;
+            return result;
+        }
+        if (used + chunk_length + 1u > capacity) {
+            size_t wanted = capacity * 2u;
+            char *bigger;
+            if (wanted < used + chunk_length + 1u)
+                wanted = used + chunk_length + 1u;
+            bigger = (char *)ALICE_MALLOC(wanted);
+            if (!bigger) {
+                ALICE_FREE(chunk);
+                break;
+            }
+            if (result)
+                memcpy(bigger, result, used);
+            ALICE_FREE(result);
+            result = bigger;
+            capacity = wanted;
+        }
+        memcpy(result + used, chunk, chunk_length);
+        used += chunk_length;
+        result[used] = '\0';
+        ALICE_FREE(chunk);
+    }
+    ALICE_FREE(result);
+    return NULL;
+}
+
+static bool alice_backend_clipboard_set(alice_window *window, const char *text) {
+    long limit;
+    char *copy;
+
+    if (!window->display || !window->window)
+        return false;
+
+    limit = (long)(XExtendedMaxRequestSize(window->display)
+        ? XExtendedMaxRequestSize(window->display)
+        : XMaxRequestSize(window->display)) * 4 - 1024;
+    if (limit <= 0 || strlen(text) > (size_t)limit)
+        return false;
+
+    copy = alice_copy_string(text);
+    if (!copy)
+        return false;
+
+    XSetSelectionOwner(window->display, window->clipboard_atom, window->window, CurrentTime);
+    if (XGetSelectionOwner(window->display, window->clipboard_atom) != window->window) {
+        ALICE_FREE(copy);
+        return false;
+    }
+    ALICE_FREE(window->clipboard_text);
+    window->clipboard_text = copy;
+    XFlush(window->display);
+    return true;
+}
+
+static char *alice_backend_clipboard_get(alice_window *window) {
+    Window owner;
+    size_t length;
+    char *text;
+
+    if (!window->display || !window->window)
+        return NULL;
+    owner = XGetSelectionOwner(window->display, window->clipboard_atom);
+    if (owner == None)
+        return NULL;
+    if (owner == window->window)
+        return window->clipboard_text ? alice_copy_string(window->clipboard_text) : NULL;
+
+    text = alice_x_clipboard_fetch(window, window->utf8_string, &length);
+    if (!text) {
+        char *latin1 = alice_x_clipboard_fetch(window, XA_STRING, &length);
+        if (latin1) {
+            text = alice_x_latin1_to_utf8(latin1, length);
+            ALICE_FREE(latin1);
+        }
+    }
+    return text;
 }
 
 static void alice_backend_text_input(alice_window *window, bool active) {
@@ -2883,6 +3298,17 @@ static void alice_backend_pump(alice_window *window) {
             }
             break;
         }
+
+        case SelectionRequest:
+            alice_x_clipboard_request(window, &event_data.xselectionrequest);
+            break;
+
+        case SelectionClear:
+            if (event_data.xselectionclear.selection == window->clipboard_atom) {
+                ALICE_FREE(window->clipboard_text);
+                window->clipboard_text = NULL;
+            }
+            break;
 
         case SelectionNotify:
             alice_x_dnd_selection(window, &event_data.xselection);
@@ -3421,6 +3847,24 @@ static void alice_backend_pump(alice_window *window) {
     }
 }
 
+static bool alice_backend_clipboard_set(alice_window *window, const char *text) {
+    (void)window;
+    return SDL_SetClipboardText(text) == 0;
+}
+
+static char *alice_backend_clipboard_get(alice_window *window) {
+    char *sdl_text, *copy;
+    (void)window;
+    if (!SDL_HasClipboardText())
+        return NULL;
+    sdl_text = SDL_GetClipboardText();
+    if (!sdl_text)
+        return NULL;
+    copy = alice_copy_string(sdl_text);
+    SDL_free(sdl_text);
+    return copy;
+}
+
 #endif /* backends */
 
 ////////////////////////////////////////////////////////////
@@ -3495,6 +3939,8 @@ void alice_destroy(alice_window *window) {
         alice_event_free_owned(&window->events[(window->event_head + index) % ALICE_EVENT_QUEUE_SIZE]);
     ALICE_FREE(window->polled_string);
     alice_backend_destroy(window);
+    ALICE_FREE(window->clipboard_read);
+    ALICE_FREE(window->clipboard_text);
     ALICE_FREE(window->surface.pixels);
     ALICE_FREE(window);
 }
@@ -3646,6 +4092,26 @@ void alice_set_text_input_rect(alice_window *window, int x, int y, int width, in
     window->text_rect_w = width  < 0 ? 0 : width;
     window->text_rect_h = height < 0 ? 0 : height;
     alice_backend_text_rect(window);
+}
+
+bool alice_set_clipboard(alice_window *window, const char *text) {
+    if (!window) return false;
+    return alice_backend_clipboard_set(window, text ? text : "");
+}
+
+const char *alice_get_clipboard(alice_window *window) {
+    if (!window) return NULL;
+
+    ALICE_FREE(window->clipboard_read);
+
+    window->clipboard_read = alice_backend_clipboard_get(window);
+    if (window->clipboard_read && !window->clipboard_read[0]) {
+        ALICE_FREE(window->clipboard_read);
+
+        window->clipboard_read = NULL;
+    }
+
+    return window->clipboard_read;
 }
 
 bool alice_mouse_down(const alice_window *window, int button) {
