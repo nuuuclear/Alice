@@ -6,7 +6,7 @@ In exactly ONE source file:
 
 Backends (automatically selected for you):
     Windows (Win32/GDI)
-        link -luser32 -lgdi32 -lshell32
+        link -luser32 -lgdi32 -lshell32 -limm32
     Linux (BSD X11)
         link -lX11
     anything else (SDL2)
@@ -47,6 +47,8 @@ Optional macros (before the implementation include):
 #ifndef ALICE_H
 #define ALICE_H
 
+#define ALICE_HAS_TEXT_INPUT 1
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -78,6 +80,7 @@ typedef struct alice_config {
     bool stretch;           // fill the whole window with a non-integer stretch
     bool fit_window;        // keep the framebuffer sized to the window (window size / scale)
     bool fullscreen;        // start in fullscreen
+    bool text_input;        // start with IME text input
 } alice_config;
 
 typedef struct alice_surface {
@@ -155,7 +158,9 @@ typedef enum alice_event_type {
     ALICE_EVENT_MOUSE_DOWN,
     ALICE_EVENT_MOUSE_UP,
     ALICE_EVENT_MOUSE_WHEEL,
-    ALICE_EVENT_DROP_FILE
+    ALICE_EVENT_DROP_FILE,
+    ALICE_EVENT_TEXT,
+    ALICE_EVENT_IME_COMPOSITION
 } alice_event_type;
 
 typedef struct alice_event {
@@ -169,6 +174,11 @@ typedef struct alice_event {
     int width;
     int height;
     const char *path; // UTF-8 path string, dnd dropped file
+    uint32_t codepoint;
+    const char *text;
+    int cursor;
+    int select_start;
+    int select_length;
 } alice_event;
 
 typedef enum alice_cursor {
@@ -202,6 +212,13 @@ ALICE_API bool alice_set_cursor_visible(alice_window *window, bool visible);
 ALICE_API bool alice_set_cursor(alice_window *window, alice_cursor cursor);
 ALICE_API bool alice_set_mouse(alice_window *window, int x, int y);
 ALICE_API bool alice_center_mouse(alice_window *window);
+
+//// text input
+
+ALICE_API void alice_start_text_input(alice_window *window);
+ALICE_API void alice_stop_text_input(alice_window *window);
+ALICE_API bool alice_is_text_input_active(const alice_window *window);
+ALICE_API void alice_set_text_input_rect(alice_window *window, int x, int y, int width, int height);
 
 //// event
 
@@ -337,6 +354,8 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
 #include <string.h>
 #include <time.h>
 #include <limits.h>
+#include <locale.h>
+#include <wchar.h>
 
 #if !defined(_WIN32) && !defined(CLOCK_MONOTONIC)
     #error "alice.h needs POSIX timers: \
@@ -395,6 +414,13 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
     #endif
     #include <windows.h>
     #include <shellapi.h>
+    #include <imm.h>
+    #if defined(_MSC_VER)
+        #pragma comment(lib, "imm32.lib")
+    #endif
+    #ifndef VK_PROCESSKEY
+        #define VK_PROCESSKEY 0xE5
+    #endif
 #elif defined(ALICE_BACKEND_X11)
     #include <X11/Xlib.h>
     #include <X11/XKBlib.h>
@@ -449,7 +475,11 @@ struct alice_window {
     alice_event     events[ALICE_EVENT_QUEUE_SIZE];
     unsigned        event_head, event_count;
     bool            quit_queued;
-    char           *drop_path;
+    char           *polled_string;
+
+    bool            text_input;
+    bool            ime_composing;
+    int             text_rect_x, text_rect_y, text_rect_w, text_rect_h;
 
     // backend specific
 #if defined(ALICE_BACKEND_WIN32)
@@ -466,6 +496,8 @@ struct alice_window {
     int             wheel_remainder;
     LONG_PTR        saved_style;
     WINDOWPLACEMENT saved_placement;
+    HIMC            default_imc;
+    wchar_t         high_surrogate;
 #elif defined(ALICE_BACKEND_X11)
     Display        *display;
     int             screen;
@@ -494,6 +526,15 @@ struct alice_window {
     int             windowed_width, windowed_height;
     Cursor          cursors[ALICE_CURSOR_COUNT];
     Cursor          blank_cursor;
+
+    long            event_mask;
+    bool            has_focus;
+    XIM             im;
+    XIC             ic;
+    XIMCallback     im_destroy_cb;
+    XIMCallback     ic_callbacks[5];
+    struct alice_x_preedit_char { uint32_t codepoint; bool target; } *preedit;
+    int             preedit_length, preedit_capacity, preedit_caret;
 #if defined(ALICE_X11_SHM)
     XShmSegmentInfo shm;
     bool            use_shm;
@@ -521,6 +562,9 @@ static bool alice_backend_set_fullscreen(alice_window *window, bool fullscreen);
 static bool alice_backend_apply_cursor(alice_window *window);
 static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y);
 
+static void alice_backend_text_input(alice_window *window, bool active);
+static void alice_backend_text_rect(alice_window *window);
+
 static void alice_update_viewport(alice_window *window);
 
 static char *alice_copy_string(const char *text) {
@@ -531,10 +575,22 @@ static char *alice_copy_string(const char *text) {
     return copy;
 }
 
-static void alice_event_free_path(alice_event *event) {
-    if (event->type == ALICE_EVENT_DROP_FILE && event->path) {
-        ALICE_FREE((void *)event->path);
-        event->path = NULL;
+static const char *alice_event_owned_string(const alice_event *event) {
+    if (event->type == ALICE_EVENT_DROP_FILE)
+        return event->path;
+    if (event->type == ALICE_EVENT_IME_COMPOSITION)
+        return event->text;
+    return NULL;
+}
+
+static void alice_event_free_owned(alice_event *event) {
+    const char *owned = alice_event_owned_string(event);
+    if (owned) {
+        ALICE_FREE((void *)owned);
+        if (event->type == ALICE_EVENT_DROP_FILE)
+            event->path = NULL;
+        else
+            event->text = NULL;
     }
 }
 
@@ -550,9 +606,17 @@ static bool alice_queue_push(alice_window *window, const alice_event *event) {
         return true;
     }
 
+    if (event->type == ALICE_EVENT_IME_COMPOSITION && window->event_count > 0
+    &&  window->events[last].type == ALICE_EVENT_IME_COMPOSITION
+    ) {
+        alice_event_free_owned(&window->events[last]);
+        window->events[last] = *event;
+        return true;
+    }
+
     if (window->event_count >= ALICE_EVENT_QUEUE_SIZE) {
         if (event->type == ALICE_EVENT_QUIT) {
-            alice_event_free_path(&window->events[last]);
+            alice_event_free_owned(&window->events[last]);
             window->events[last] = *event;
         }
         return false;
@@ -560,6 +624,13 @@ static bool alice_queue_push(alice_window *window, const alice_event *event) {
     window->events[(window->event_head + window->event_count) % ALICE_EVENT_QUEUE_SIZE] = *event;
     window->event_count++;
     return true;
+}
+
+static bool alice_input_codepoint_ok(uint32_t codepoint) {
+    return codepoint >= 0x20u && codepoint <= 0x10FFFFu
+        && codepoint != 0x7Fu
+        && !(codepoint >= 0x80u && codepoint <= 0x9Fu)
+        && !(codepoint >= 0xD800u && codepoint <= 0xDFFFu);
 }
 
 void alice_push_event(alice_window *window, const alice_event *event) {
@@ -610,7 +681,6 @@ void alice_push_event(alice_window *window, const alice_event *event) {
         break;
 
     case ALICE_EVENT_DROP_FILE: {
-        // the queue keeps its own copy of the path
         alice_event owned;
         if (!event->path)
             return;
@@ -620,6 +690,40 @@ void alice_push_event(alice_window *window, const alice_event *event) {
             return;
         if (!alice_queue_push(window, &owned))
             ALICE_FREE((void *)owned.path);
+        return;
+    }
+
+    case ALICE_EVENT_TEXT:
+        if (!alice_input_codepoint_ok(event->codepoint))
+            return;
+        break;
+
+    case ALICE_EVENT_IME_COMPOSITION: {
+        alice_event owned = *event;
+        int length;
+
+        owned.text = alice_copy_string(event->text ? event->text : "");
+        if (!owned.text)
+            return;
+        length = (int)strlen(owned.text);
+
+        if (owned.cursor < 0)
+            owned.cursor = 0;
+        if (owned.cursor > length)
+            owned.cursor = length;
+        if (owned.select_start < 0)
+            owned.select_start = 0;
+        if (owned.select_start > length)
+            owned.select_start = length;
+        if (owned.select_length < 0)
+            owned.select_length = 0;
+        if (owned.select_length > length - owned.select_start)
+            owned.select_length = length - owned.select_start;
+        
+        window->ime_composing = length > 0;
+        if (!alice_queue_push(window, &owned))
+            ALICE_FREE((void *)owned.text);
+        
         return;
     }
 
@@ -633,8 +737,8 @@ bool alice_poll_event(alice_window *window, alice_event *event) {
     if (!window || !event)
         return false;
 
-    ALICE_FREE(window->drop_path);
-    window->drop_path = NULL;
+    ALICE_FREE(window->polled_string);
+    window->polled_string = NULL;
 
     if (window->event_count == 0)
         alice_backend_pump(window);
@@ -647,8 +751,8 @@ bool alice_poll_event(alice_window *window, alice_event *event) {
     
     if (event->type == ALICE_EVENT_QUIT)
         window->quit_queued = false;
-    else if (event->type == ALICE_EVENT_DROP_FILE)
-        window->drop_path = (char *)event->path;
+    else
+        window->polled_string = (char *)alice_event_owned_string(event);
 
     return true;
 }
@@ -751,10 +855,123 @@ static ALICE_UNUSED alice_event alice_make_event(alice_event_type type) {
 }
 
 static ALICE_UNUSED void alice_emit_key(alice_window *window, int key, bool down, bool repeat) {
-    alice_event event = alice_make_event(down ? ALICE_EVENT_KEY_DOWN : ALICE_EVENT_KEY_UP);
+    alice_event event;
+    if (!down && window->text_input && key > 0 && key < ALICE_KEY_COUNT && !window->keys[key])
+        return;
+    event = alice_make_event(down ? ALICE_EVENT_KEY_DOWN : ALICE_EVENT_KEY_UP);
     event.key = key;
     event.repeat = down && repeat;
     alice_push_event(window, &event);
+}
+
+static ALICE_UNUSED size_t alice_u8_next(const unsigned char *p, size_t avail, uint32_t *out) {
+    unsigned lead = p[0];
+    uint32_t codepoint;
+    size_t need, index;
+
+    if (lead < 0x80u) {
+        *out = lead;
+        return 1;
+    }
+
+    if (lead >= 0xC2u && lead <= 0xDFu) {
+        need = 1;
+        codepoint = lead & 0x1Fu;
+    }
+    else if (lead >= 0xE0u && lead <= 0xEFu) {
+        need = 2;
+        codepoint = lead & 0x0Fu;
+    }
+    else if (lead >= 0xF0u && lead <= 0xF4u) {
+        need = 3;
+        codepoint = lead & 0x07u;
+    }
+    else goto invalid;
+
+    for (index = 1; index <= need; ++index) {
+        if (index >= avail || (p[index] & 0xC0u) != 0x80u) {
+            goto invalid;
+        }
+
+        codepoint = (codepoint << 6) | (p[index] & 0x3Fu);
+    }
+    if ((need == 2 && codepoint < 0x800u)
+    ||  (need == 3 && (codepoint < 0x10000u || codepoint > 0x10FFFFu))
+    ||  (codepoint >= 0xD800u && codepoint <= 0xDFFFu)
+    ) goto invalid;
+
+    *out = codepoint;
+    return need + 1;
+invalid:
+    *out = 0xFFFDu;
+    return 1;
+}
+
+static ALICE_UNUSED int alice_u8_encode(uint32_t codepoint, char *out) {
+    if (codepoint > 0x10FFFFu || (codepoint >= 0xD800u && codepoint <= 0xDFFFu))
+        return 0;
+    if (codepoint < 0x80u) {
+        out[0] = (char)codepoint;
+        return 1;
+    }
+    if (codepoint < 0x800u) {
+        out[0] = (char)(0xC0u | (codepoint >> 6));
+        out[1] = (char)(0x80u | (codepoint & 0x3Fu));
+        return 2;
+    }
+    if (codepoint < 0x10000u) {
+        out[0] = (char)(0xE0u | (codepoint >> 12));
+        out[1] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (codepoint & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (codepoint >> 18));
+    out[1] = (char)(0x80u | ((codepoint >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (codepoint & 0x3Fu));
+    return 4;
+}
+
+static ALICE_UNUSED void alice_emit_text(alice_window *window, uint32_t codepoint) {
+    alice_event event;
+    if (!window->text_input || !alice_input_codepoint_ok(codepoint))
+        return;
+    event = alice_make_event(ALICE_EVENT_TEXT);
+    event.codepoint = codepoint;
+    alice_push_event(window, &event);
+}
+
+static ALICE_UNUSED void alice_emit_text_utf8(alice_window *window, const char *text, size_t length) {
+    size_t at = 0;
+    while (at < length) {
+        uint32_t codepoint;
+        at += alice_u8_next((const unsigned char *)text + at, length - at, &codepoint);
+        alice_emit_text(window, codepoint);
+    }
+}
+
+static ALICE_UNUSED void alice_emit_ime(
+    alice_window *window, const char *text, int cursor, int select_start, int select_length
+) {
+    alice_event event;
+    if (!window->text_input)
+        return;
+    if ((!text || !text[0]) && !window->ime_composing)
+        return; // nothing to clear
+    event = alice_make_event(ALICE_EVENT_IME_COMPOSITION);
+    event.text = text ? text : "";
+    event.cursor = cursor;
+    event.select_start = select_start;
+    event.select_length = select_length;
+    alice_push_event(window, &event);
+}
+
+static ALICE_UNUSED void alice_input_rect_pixels(const alice_window *window, int *x, int *y, int *w, int *h) {
+    int fw = window->surface.width, fh = window->surface.height;
+    *x = window->view_x + (int)((int64_t)window->text_rect_x * window->view_w / fw);
+    *y = window->view_y + (int)((int64_t)window->text_rect_y * window->view_h / fh);
+    *w = (int)((int64_t)window->text_rect_w * window->view_w / fw);
+    *h = (int)((int64_t)window->text_rect_h * window->view_h / fh);
 }
 
 static ALICE_UNUSED void alice_emit_mouse_move(alice_window *window, int pixel_x, int pixel_y) {
@@ -831,6 +1048,8 @@ static bool alice_backend_set_title(alice_window *window, const char *title) { (
 static bool alice_backend_set_fullscreen(alice_window *window, bool fullscreen) { (void)window; (void)fullscreen; return true; }
 static bool alice_backend_apply_cursor(alice_window *window) { (void)window; return true; }
 static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y) { (void)window; (void)pixel_x; (void)pixel_y; return true; }
+static void alice_backend_text_input(alice_window *window, bool active) { (void)window; (void)active; }
+static void alice_backend_text_rect(alice_window *window) { (void)window; }
 
 #elif defined(ALICE_BACKEND_WIN32)
 
@@ -1052,6 +1271,148 @@ static void alice_win_set_cursor(const alice_window *window) {
     SetCursor(window->cursor_hidden ? NULL : LoadCursor(NULL, name));
 }
 
+static wchar_t *alice_win_ime_string(HIMC imc, DWORD kind, int *count) {
+    LONG bytes = ImmGetCompositionStringW(imc, kind, NULL, 0);
+    wchar_t *buffer;
+
+    *count = 0;
+    if (bytes <= 0)
+        return NULL;
+    buffer = (wchar_t *)ALICE_MALLOC((size_t)bytes + sizeof(wchar_t));
+    if (!buffer)
+        return NULL;
+    if (ImmGetCompositionStringW(imc, kind, buffer, (DWORD)bytes) != bytes) {
+        ALICE_FREE(buffer);
+        return NULL;
+    }
+    *count = (int)(bytes / (LONG)sizeof(wchar_t));
+    buffer[*count] = 0;
+    return buffer;
+}
+
+static void alice_win_emit_utf16(alice_window *window, const wchar_t *units, int count) {
+    int index;
+    for (index = 0; index < count; ++index) {
+        uint32_t codepoint = units[index];
+        if (codepoint >= 0xD800u && codepoint <= 0xDBFFu
+        &&  index + 1 < count && units[index + 1] >= 0xDC00u && units[index + 1] <= 0xDFFFu
+        ) {
+            codepoint = 0x10000u + ((codepoint - 0xD800u) << 10) + (uint32_t)(units[index + 1] - 0xDC00u);
+            ++index;
+        }
+        alice_emit_text(window, codepoint);
+    }
+}
+
+static void alice_win_place_ime(alice_window *window, HIMC imc) {
+    COMPOSITIONFORM composition;
+    CANDIDATEFORM candidate;
+    int x, y, w, h;
+
+    alice_input_rect_pixels(window, &x, &y, &w, &h);
+
+    memset(&composition, 0, sizeof(composition));
+    composition.dwStyle = CFS_POINT;
+    composition.ptCurrentPos.x = x;
+    composition.ptCurrentPos.y = y;
+    ImmSetCompositionWindow(imc, &composition);
+
+    memset(&candidate, 0, sizeof(candidate));
+    candidate.dwIndex = 0;
+    candidate.dwStyle = CFS_EXCLUDE;
+    candidate.ptCurrentPos.x = x;
+    candidate.ptCurrentPos.y = y + h;
+    candidate.rcArea.left = x;
+    candidate.rcArea.top = y;
+    candidate.rcArea.right = x + w;
+    candidate.rcArea.bottom = y + h;
+    ImmSetCandidateWindow(imc, &candidate);
+}
+
+static void alice_win_ime_composition(alice_window *window, LPARAM flags) {
+    HIMC imc = ImmGetContext(window->hwnd);
+    wchar_t *result = NULL, *units = NULL;
+    BYTE *attributes = NULL;
+    int result_count = 0, count = 0, index;
+
+    if (!imc)
+        return;
+
+    if (flags & GCS_RESULTSTR) {
+        result = alice_win_ime_string(imc, GCS_RESULTSTR, &result_count);
+        if (result)
+            alice_win_emit_utf16(window, result, result_count);
+        ALICE_FREE(result);
+    }
+
+    units = alice_win_ime_string(imc, GCS_COMPSTR, &count);
+    if (units) {
+        char *text = (char *)ALICE_MALLOC((size_t)count * 3u + 1u);
+        int *offsets = (int *)ALICE_MALLOC(((size_t)count + 1u) * sizeof(int));
+        int cursor, select_start = 0, select_end = 0, offset = 0;
+
+        attributes = (BYTE *)ALICE_MALLOC((size_t)count + 1u);
+        if (attributes
+        &&  ImmGetCompositionStringW(imc, GCS_COMPATTR, attributes, (DWORD)count) != count
+        ) memset(attributes, 0, (size_t)count + 1u);
+
+        if (text && offsets) {
+            for (index = 0; index < count; ++index) {
+                uint32_t codepoint = units[index];
+                offsets[index] = offset;
+
+                if (codepoint >= 0xD800u
+                &&  codepoint <= 0xDBFFu
+                &&  index + 1 < count
+                &&  units[index + 1] >= 0xDC00u
+                &&  units[index + 1] <= 0xDFFFu
+                ) {
+                    codepoint = 0x10000u + ((codepoint - 0xD800u) << 10) + (uint32_t)(units[index + 1] - 0xDC00u);
+                    offsets[++index] = offset;
+                }
+
+                offset += alice_u8_encode(codepoint, text + offset);
+            }
+
+            offsets[count] = offset;
+            text[offset] = '\0';
+
+            cursor = (int)LOWORD(ImmGetCompositionStringW(imc, GCS_CURSORPOS, NULL, 0));
+            if (cursor < 0)
+                cursor = 0;
+            if (cursor > count)
+                cursor = count;
+
+            if (attributes) {
+                for (index = 0; index < count; ++index) {
+                    if (attributes[index] == ATTR_TARGET_CONVERTED
+                    ||  attributes[index] == ATTR_TARGET_NOTCONVERTED
+                    ) break;
+                }
+                if (index < count) {
+                    int end = index;
+                    while (end < count
+                    &&    (attributes[end] == ATTR_TARGET_CONVERTED
+                        || attributes[end] == ATTR_TARGET_NOTCONVERTED)
+                    ) ++end;
+                    select_start = offsets[index];
+                    select_end = offsets[end];
+                }
+            }
+            alice_emit_ime(window, text, offsets[cursor], select_start, select_end - select_start);
+        }
+        ALICE_FREE(text);
+        ALICE_FREE(offsets);
+        ALICE_FREE(attributes);
+    } else {
+        alice_emit_ime(window, "", 0, 0, 0);
+    }
+    ALICE_FREE(units);
+
+    alice_win_place_ime(window, imc);
+    ImmReleaseContext(window->hwnd, imc);
+}
+
 static LRESULT CALLBACK alice_win_proc(HWND hwnd, UINT msg, WPARAM message_word, LPARAM message_parameter) {
     alice_window *window = (alice_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -1080,6 +1441,8 @@ static LRESULT CALLBACK alice_win_proc(HWND hwnd, UINT msg, WPARAM message_word,
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        if (message_word == VK_PROCESSKEY)
+            break;
         alice_emit_key(
             window,
             alice_win_key(message_word, message_parameter),
@@ -1100,6 +1463,62 @@ static LRESULT CALLBACK alice_win_proc(HWND hwnd, UINT msg, WPARAM message_word,
 
     case WM_KILLFOCUS:
         alice_release_all(window);
+        break;
+
+    case WM_CHAR:
+        if (window->text_input) {
+            wchar_t unit = (wchar_t)message_word;
+            if (unit >= 0xD800 && unit <= 0xDBFF) {
+                window->high_surrogate = unit;
+            } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+                if (window->high_surrogate) {
+                    wchar_t pair[2];
+                    pair[0] = window->high_surrogate;
+                    pair[1] = unit;
+                    alice_win_emit_utf16(window, pair, 2);
+                }
+                window->high_surrogate = 0;
+
+            } else {
+                window->high_surrogate = 0;
+                alice_emit_text(window, (uint32_t)unit);
+            }
+        }
+        return 0;
+
+    case WM_IME_SETCONTEXT:
+        message_parameter = (LPARAM)((DWORD)message_parameter & ~(DWORD)ISC_SHOWUICOMPOSITIONWINDOW);
+        break;
+
+    case WM_IME_STARTCOMPOSITION:
+        if (window->text_input)
+            return 0;
+        break;
+
+    case WM_IME_COMPOSITION:
+        if (window->text_input) {
+            alice_win_ime_composition(window, message_parameter);
+            return 0;
+        }
+        break;
+
+    case WM_IME_ENDCOMPOSITION:
+        if (window->text_input) {
+            alice_emit_ime(window, "", 0, 0, 0);
+            return 0;
+        }
+        break;
+
+    case WM_IME_NOTIFY:
+        if (window->text_input
+        &&  (message_word == IMN_OPENCANDIDATE || message_word == IMN_CHANGECANDIDATE)
+        ) {
+            HIMC imc = ImmGetContext(hwnd);
+            if (imc) {
+                alice_win_place_ime(window, imc);
+                ImmReleaseContext(hwnd, imc);
+            }
+        }
         break;
 
     case WM_SIZE:
@@ -1252,6 +1671,10 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     if (!window->hwnd) return false;
     DragAcceptFiles(window->hwnd, TRUE);
 
+    window->default_imc = ImmGetContext(window->hwnd);
+    if (window->default_imc)
+        ImmReleaseContext(window->hwnd, window->default_imc);
+
     window->dc = GetDC(window->hwnd);
     if (!window->dc) return false;
     window->mem_dc = CreateCompatibleDC(window->dc);
@@ -1368,6 +1791,33 @@ static bool alice_backend_apply_cursor(alice_window *window) {
     &&  PtInRect(&client, point)
     )   alice_win_set_cursor(window);
     return true;
+}
+
+static void alice_backend_text_input(alice_window *window, bool active) {
+    if (!window->hwnd)
+        return;
+    if (active) {
+        ImmAssociateContext(window->hwnd, window->default_imc);
+    } else {
+        HIMC imc = ImmGetContext(window->hwnd);
+        if (imc) {
+            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(window->hwnd, imc);
+        }
+        ImmAssociateContext(window->hwnd, NULL);
+        window->high_surrogate = 0;
+    }
+}
+
+static void alice_backend_text_rect(alice_window *window) {
+    HIMC imc;
+    if (!window->hwnd || !window->text_input)
+        return;
+    imc = ImmGetContext(window->hwnd);
+    if (imc) {
+        alice_win_place_ime(window, imc);
+        ImmReleaseContext(window->hwnd, imc);
+    }
 }
 
 static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y) {
@@ -1638,6 +2088,306 @@ static void alice_x_dnd_selection(alice_window *window, const XSelectionEvent *e
             success ? 1 : 0, success ? (long)window->xdnd_action_copy : 0, 0
         );
     alice_x_dnd_reset(window);
+}
+
+static void alice_x_im_destroyed(XIM im, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    (void)im; (void)call;
+    window->im = NULL;
+    window->ic = NULL;
+}
+
+static void alice_x_ic_destroyed(XIC ic, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    (void)ic; (void)call;
+    window->ic = NULL;
+}
+
+static void alice_x_emit_preedit(alice_window *window) {
+    int count = window->preedit_length, index, offset = 0;
+    int cursor_index = window->preedit_caret;
+    int cursor = 0, select_start = 0, select_end = 0;
+    bool in_target = false, seen_target = false;
+    char *text = (char *)ALICE_MALLOC((size_t)count * 4u + 1u);
+
+    if (!text)
+        return;
+    if (cursor_index < 0) cursor_index = 0;
+    if (cursor_index > count) cursor_index = count;
+
+    for (index = 0; index < count; ++index) {
+        bool target = window->preedit[index].target;
+        if (index == cursor_index)
+            cursor = offset;
+        if (target && !seen_target) {
+            seen_target = in_target = true;
+            select_start = offset;
+        } else if (!target && in_target) {
+            in_target = false;
+            select_end = offset;
+        }
+        offset += alice_u8_encode(window->preedit[index].codepoint, text + offset);
+    }
+    if (cursor_index >= count)
+        cursor = offset;
+    if (in_target)
+        select_end = offset;
+    text[offset] = '\0';
+
+    alice_emit_ime(window, text, cursor, select_start, seen_target ? select_end - select_start : 0);
+    ALICE_FREE(text);
+}
+
+static int alice_x_preedit_start(XIC ic, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    (void)ic; (void)call;
+    window->preedit_length = 0;
+    window->preedit_caret = 0;
+    return -1;
+}
+
+static void alice_x_preedit_done(XIC ic, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    (void)ic; (void)call;
+    window->preedit_length = 0;
+    window->preedit_caret = 0;
+    alice_x_emit_preedit(window);
+}
+
+static void alice_x_preedit_caret(XIC ic, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    XIMPreeditCaretCallbackStruct *caret = (XIMPreeditCaretCallbackStruct *)call;
+    (void)ic;
+    if (caret && caret->direction == XIMAbsolutePosition) {
+        window->preedit_caret = caret->position;
+        alice_x_emit_preedit(window);
+    }
+}
+
+static void alice_x_preedit_draw(XIC ic, XPointer client, XPointer call) {
+    alice_window *window = (alice_window *)client;
+    XIMPreeditDrawCallbackStruct *draw = (XIMPreeditDrawCallbackStruct *)call;
+    struct alice_x_preedit_char *inserted = NULL;
+    int first, removed, count = 0, new_length, index;
+    (void)ic;
+
+    if (!draw)
+        return;
+    first   = draw->chg_first < 0 ? 0 : draw->chg_first;
+    removed = draw->chg_length < 0 ? 0 : draw->chg_length;
+    if (first > window->preedit_length)
+        first = window->preedit_length;
+    if (removed > window->preedit_length - first)
+        removed = window->preedit_length - first;
+
+    if (draw->text && draw->text->length > 0) {
+        XIMText *source = draw->text;
+        inserted = (struct alice_x_preedit_char *)
+            ALICE_MALLOC((size_t)source->length * sizeof(*inserted));
+        if (!inserted)
+            return;
+        if (source->encoding_is_wchar) {
+            for (index = 0; index < (int)source->length && source->string.wide_char[index]; ++index)
+                inserted[count++].codepoint = (uint32_t)source->string.wide_char[index];
+        } else if (source->string.multi_byte) {
+            const char *bytes = source->string.multi_byte;
+            mbstate_t state;
+            memset(&state, 0, sizeof(state));
+            while (count < (int)source->length && *bytes) {
+                wchar_t wide;
+                size_t used = mbrtowc(&wide, bytes, MB_CUR_MAX, &state);
+                if (used == (size_t)-1 || used == (size_t)-2 || used == 0)
+                    break;
+                inserted[count++].codepoint = (uint32_t)wide;
+                bytes += used;
+            }
+        }
+        for (index = 0; index < count; ++index) {
+            inserted[index].target
+            =   source->feedback
+            &&  (source->feedback[index] & (XIMReverse | XIMHighlight)) != 0;
+        }
+    }
+
+    new_length = window->preedit_length - removed + count;
+    if (new_length > window->preedit_capacity) {
+        int capacity = new_length < 64 ? 64 : new_length * 2;
+        struct alice_x_preedit_char *grown = (struct alice_x_preedit_char *)
+            ALICE_MALLOC((size_t)capacity * sizeof(*grown));
+        if (!grown) {
+            ALICE_FREE(inserted);
+            return;
+        }
+        if (window->preedit_length > 0)
+            memcpy(grown, window->preedit, (size_t)window->preedit_length * sizeof(*grown));
+        ALICE_FREE(window->preedit);
+        window->preedit = grown;
+        window->preedit_capacity = capacity;
+    }
+    memmove(
+        window->preedit + first + count, window->preedit + first + removed,
+        (size_t)(window->preedit_length - first - removed) * sizeof(*window->preedit)
+    );
+    if (count > 0)
+        memcpy(window->preedit + first, inserted, (size_t)count * sizeof(*inserted));
+    window->preedit_length = new_length;
+    window->preedit_caret = draw->caret;
+    ALICE_FREE(inserted);
+    alice_x_emit_preedit(window);
+}
+
+static void alice_x_create_input_context(alice_window *window) {
+    XIMStyles *styles = NULL;
+    XIMStyle callbacks_style = XIMPreeditCallbacks | XIMStatusNothing;
+    XIMStyle plain_style     = XIMPreeditNothing   | XIMStatusNothing;
+    bool has_callbacks = false, has_plain = false;
+    unsigned long filter = 0;
+    unsigned index;
+
+    if (strcmp(setlocale(LC_CTYPE, NULL), "C") == 0)
+        setlocale(LC_CTYPE, "");
+    XSetLocaleModifiers("");
+
+    window->im = XOpenIM(window->display, NULL, NULL, NULL);
+    if (!window->im) {
+        XSetLocaleModifiers("@im=none");
+        window->im = XOpenIM(window->display, NULL, NULL, NULL);
+    }
+    if (!window->im)
+        return;
+
+    window->im_destroy_cb.client_data = (XPointer)window;
+    window->im_destroy_cb.callback = (XIMProc)(void (*)(void))alice_x_im_destroyed;
+    XSetIMValues(window->im, XNDestroyCallback, &window->im_destroy_cb, NULL);
+
+    if (XGetIMValues(window->im, XNQueryInputStyle, &styles, NULL) != NULL || !styles) {
+        XCloseIM(window->im);
+        window->im = NULL;
+        return;
+    }
+    for (index = 0; index < styles->count_styles; ++index) {
+        if (styles->supported_styles[index] == callbacks_style) has_callbacks = true;
+        if (styles->supported_styles[index] == plain_style)     has_plain = true;
+    }
+    XFree(styles);
+
+    window->ic_callbacks[0].client_data = (XPointer)window;
+    window->ic_callbacks[0].callback    = (XIMProc)(void (*)(void))alice_x_ic_destroyed;
+    window->ic_callbacks[1].client_data = (XPointer)window;
+    window->ic_callbacks[1].callback    = (XIMProc)(void (*)(void))alice_x_preedit_start;
+    window->ic_callbacks[2].client_data = (XPointer)window;
+    window->ic_callbacks[2].callback    = (XIMProc)(void (*)(void))alice_x_preedit_done;
+    window->ic_callbacks[3].client_data = (XPointer)window;
+    window->ic_callbacks[3].callback    = (XIMProc)(void (*)(void))alice_x_preedit_draw;
+    window->ic_callbacks[4].client_data = (XPointer)window;
+    window->ic_callbacks[4].callback    = (XIMProc)(void (*)(void))alice_x_preedit_caret;
+
+    if (has_callbacks) {
+        XVaNestedList list = XVaCreateNestedList(
+            0,
+            XNPreeditStartCallback, &window->ic_callbacks[1],
+            XNPreeditDoneCallback,  &window->ic_callbacks[2],
+            XNPreeditDrawCallback,  &window->ic_callbacks[3],
+            XNPreeditCaretCallback, &window->ic_callbacks[4],
+            NULL
+        );
+        window->ic = XCreateIC(
+            window->im,
+            XNInputStyle, callbacks_style,
+            XNClientWindow, window->window,
+            XNFocusWindow, window->window,
+            XNPreeditAttributes, list,
+            XNDestroyCallback, &window->ic_callbacks[0],
+            NULL
+        );
+        XFree(list);
+    }
+
+    if (!window->ic && has_plain) {
+        window->ic = XCreateIC(
+            window->im,
+            XNInputStyle, plain_style,
+            XNClientWindow, window->window,
+            XNFocusWindow, window->window,
+            XNDestroyCallback, &window->ic_callbacks[0],
+            NULL
+        );
+    }
+
+    if (!window->ic) {
+        XCloseIM(window->im);
+        window->im = NULL;
+        return;
+    }
+
+    if (XGetICValues(window->ic, XNFilterEvents, &filter, NULL) == NULL) {
+        XSelectInput(window->display, window->window, window->event_mask | (long)filter);
+    }
+}
+
+static void alice_x_update_ic_focus(alice_window *window) {
+    if (!window->ic)
+        return;
+    if (window->text_input && window->has_focus)
+        XSetICFocus(window->ic);
+    else
+        XUnsetICFocus(window->ic);
+}
+
+static void alice_x_place_spot(alice_window *window) {
+    XPoint spot;
+    XVaNestedList list;
+    int x, y, w, h;
+
+    if (!window->ic)
+        return;
+    alice_input_rect_pixels(window, &x, &y, &w, &h);
+    spot.x = (short)x;
+    spot.y = (short)(y + h);
+    list = XVaCreateNestedList(0, XNSpotLocation, &spot, NULL);
+    XSetICValues(window->ic, XNPreeditAttributes, list, NULL);
+    XFree(list);
+}
+
+static void alice_x_press(alice_window *window, XKeyEvent *xkey, bool force_repeat) {
+    int key = alice_x_key(alice_x_keysym(xkey));
+    bool repeat = force_repeat || (key > 0 && key < ALICE_KEY_COUNT && window->keys[key]);
+    bool emit_key = true;
+
+    if (window->text_input) {
+        char stack[64];
+        char *buffer = stack, *heap = NULL;
+        int length;
+        KeySym symbol = NoSymbol;
+
+        if (window->ic) {
+            Status status = XLookupNone;
+            length = Xutf8LookupString(window->ic, xkey, buffer, (int)sizeof(stack), &symbol, &status);
+            if (status == XBufferOverflow) {
+                heap = (char *)ALICE_MALLOC((size_t)length + 1u);
+                buffer = heap;
+                length = heap
+                    ? Xutf8LookupString(window->ic, xkey, heap, length, &symbol, &status)
+                    : 0;
+                if (!heap)
+                    status = XLookupNone;
+            }
+            if (status == XLookupChars || status == XLookupBoth)
+                alice_emit_text_utf8(window, buffer, (size_t)length);
+            if (status == XLookupChars)
+                emit_key = false;
+        } else {
+            int index;
+            length = XLookupString(xkey, stack, (int)sizeof(stack), &symbol, NULL);
+            for (index = 0; index < length; ++index)
+                alice_emit_text(window, (unsigned char)stack[index]);
+            if (length == 0 && (symbol & 0xFF000000ul) == 0x01000000ul)
+                alice_emit_text(window, (uint32_t)(symbol & 0x00FFFFFFul));
+        }
+        ALICE_FREE(heap);
+    }
+    if (emit_key)
+        alice_emit_key(window, key, true, repeat);
 }
 
 static int alice_x_lowest_bit(unsigned long mask) {
@@ -1975,6 +2725,15 @@ static void alice_x_sync_fullscreen(alice_window *window) {
 
 static void alice_backend_destroy(alice_window *window) {
     alice_x_free_image(window);
+    if (window->ic)
+        XDestroyIC(window->ic);
+    if (window->im)
+        XCloseIM(window->im);
+    window->ic = NULL;
+    window->im = NULL;
+    ALICE_FREE(window->preedit);
+    window->preedit = NULL;
+
     if (window->display) {
         int cursor_index;
         for (cursor_index = 0; cursor_index < (int)ALICE_CURSOR_COUNT; ++cursor_index) {
@@ -2031,6 +2790,7 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     window->net_wm_icon_name  = XInternAtom(window->display, "_NET_WM_ICON_NAME", False);
     window->utf8_string       = XInternAtom(window->display, "UTF8_STRING", False);
     alice_x_apply_title(window, title);
+    window->event_mask = events;
     XSelectInput(window->display, window->window, events);
 
     window->wm_protocols = XInternAtom(window->display, "WM_PROTOCOLS", False);
@@ -2068,15 +2828,42 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     if (!window->gc || !alice_x_resize_image(window, window->view_w, window->view_h) || !alice_x_setup_format(window))
         return false;
 
+    alice_x_create_input_context(window);
+
     XMapWindow(window->display, window->window);
     XFlush(window->display);
     return true;
+}
+
+static void alice_backend_text_input(alice_window *window, bool active) {
+    if (!window->display || !window->ic)
+        return;
+    if (!active) {
+        char *reset = XmbResetIC(window->ic);
+        if (reset)
+            XFree(reset);
+        window->preedit_length = 0;
+        window->preedit_caret = 0;
+    } else {
+        alice_x_place_spot(window);
+    }
+    alice_x_update_ic_focus(window);
+    XFlush(window->display);
+}
+
+static void alice_backend_text_rect(alice_window *window) {
+    if (!window->display || !window->ic)
+        return;
+    alice_x_place_spot(window);
+    XFlush(window->display);
 }
 
 static void alice_backend_pump(alice_window *window) {
     while (window->display && XPending(window->display) > 0) {
         XEvent event_data;
         XNextEvent(window->display, &event_data);
+        if (XFilterEvent(&event_data, None))
+            continue;
 
         switch (event_data.type) {
         case ClientMessage: {
@@ -2124,12 +2911,9 @@ static void alice_backend_pump(alice_window *window) {
             break;
         }
 
-        case KeyPress: {
-            int key = alice_x_key(alice_x_keysym(&event_data.xkey));
-            bool repeat = key > 0 && key < ALICE_KEY_COUNT && window->keys[key];
-            alice_emit_key(window, key, true, repeat);
+        case KeyPress:
+            alice_x_press(window, &event_data.xkey, false);
             break;
-        }
 
         case KeyRelease: {
             int key = alice_x_key(alice_x_keysym(&event_data.xkey));
@@ -2142,7 +2926,8 @@ static void alice_backend_pump(alice_window *window) {
                 &&  next.xkey.keycode == event_data.xkey.keycode
                 ) {
                     XNextEvent(window->display, &next);
-                    alice_emit_key(window, key, true, true);
+                    if (!XFilterEvent(&next, None))
+                        alice_x_press(window, &next.xkey, true);
                     break;
                 }
             }
@@ -2175,7 +2960,14 @@ static void alice_backend_pump(alice_window *window) {
                 );
             break;
 
+        case FocusIn:
+            window->has_focus = true;
+            alice_x_update_ic_focus(window);
+            break;
+
         case FocusOut:
+            window->has_focus = false;
+            alice_x_update_ic_focus(window);
             alice_release_all(window);
             break;
 
@@ -2392,6 +3184,13 @@ static bool alice_backend_create(alice_window *window, const alice_config *confi
     Uint32 flags = SDL_WINDOW_SHOWN | (window->resizable ? SDL_WINDOW_RESIZABLE : 0);
     int client_width, client_height;
 
+#if defined(SDL_HINT_IME_SHOW_UI)
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+#endif
+#if defined(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT)
+    SDL_SetHint(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT, "1");
+#endif
+
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0)
         return false;
     window->video_initialised = true;
@@ -2475,6 +3274,43 @@ static bool alice_backend_apply_cursor(alice_window *window) {
     return true;
 }
 
+static void alice_backend_text_rect(alice_window *window) {
+    SDL_Rect rect;
+    int x, y, w, h;
+    if (!window->window)
+        return;
+    alice_input_rect_pixels(window, &x, &y, &w, &h);
+    rect.x = x; rect.y = y; rect.w = w; rect.h = h;
+    SDL_SetTextInputRect(&rect);
+}
+
+static void alice_backend_text_input(alice_window *window, bool active) {
+    if (!window->window)
+        return;
+    if (active) {
+        alice_backend_text_rect(window);
+        SDL_StartTextInput();
+    } else {
+        SDL_StopTextInput();
+    }
+}
+
+static int alice_sdl_char_to_byte(const char *text, int chars) {
+    const unsigned char *at = (const unsigned char *)text;
+    while (chars > 0 && *at) {
+        uint32_t codepoint;
+        at += alice_u8_next(at, 4, &codepoint);
+        --chars;
+    }
+    return (int)((const char *)at - text);
+}
+
+static void alice_sdl_emit_edit(alice_window *window, const char *text, int start, int length) {
+    int from = alice_sdl_char_to_byte(text, start);
+    int to = alice_sdl_char_to_byte(text, start + (length > 0 ? length : 0));
+    alice_emit_ime(window, text, from, from, to - from);
+}
+
 static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y) {
     if (!window->window || !(SDL_GetWindowFlags(window->window) & SDL_WINDOW_INPUT_FOCUS))
         return false;
@@ -2528,6 +3364,24 @@ static void alice_backend_pump(alice_window *window) {
         case SDL_KEYUP:
             alice_emit_key(window, alice_sdl_key(event_data.key.keysym.sym), false, false);
             break;
+
+        case SDL_TEXTINPUT:
+            if (event_data.text.windowID == window->window_id)
+                alice_emit_text_utf8(window, event_data.text.text, strlen(event_data.text.text));
+            break;
+
+        case SDL_TEXTEDITING:
+            if (event_data.edit.windowID == window->window_id)
+                alice_sdl_emit_edit(window, event_data.edit.text, event_data.edit.start, event_data.edit.length);
+            break;
+
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+        case SDL_TEXTEDITING_EXT:
+            if (event_data.editExt.windowID == window->window_id && event_data.editExt.text)
+                alice_sdl_emit_edit(window, event_data.editExt.text, event_data.editExt.start, event_data.editExt.length);
+            SDL_free(event_data.editExt.text);
+            break;
+#endif
 
         case SDL_MOUSEMOTION:
             alice_emit_mouse_move(window, event_data.motion.x, event_data.motion.y);
@@ -2627,6 +3481,8 @@ alice_window *alice_create(const alice_config *config) {
         ALICE_FREE(window);
         return NULL;
     }
+    window->text_input = config->text_input;
+    alice_backend_text_input(window, window->text_input);
     if (config->fullscreen)
         alice_set_fullscreen(window, true);
     return window;
@@ -2636,8 +3492,8 @@ void alice_destroy(alice_window *window) {
     unsigned index;
     if (!window) return;
     for (index = 0; index < window->event_count; ++index)
-        alice_event_free_path(&window->events[(window->event_head + index) % ALICE_EVENT_QUEUE_SIZE]);
-    ALICE_FREE(window->drop_path);
+        alice_event_free_owned(&window->events[(window->event_head + index) % ALICE_EVENT_QUEUE_SIZE]);
+    ALICE_FREE(window->polled_string);
     alice_backend_destroy(window);
     ALICE_FREE(window->surface.pixels);
     ALICE_FREE(window);
@@ -2759,6 +3615,37 @@ bool alice_key_down(const alice_window *window, int key) {
     return key > 0
         && key < ALICE_KEY_COUNT
         && window->keys[key];
+}
+
+void alice_start_text_input(alice_window *window) {
+    if (!window || window->text_input)
+        return;
+    window->text_input = true;
+    alice_backend_text_input(window, true);
+}
+
+void alice_stop_text_input(alice_window *window) {
+    if (!window || !window->text_input)
+        return;
+    window->text_input = false;
+    alice_backend_text_input(window, false);
+    if (window->ime_composing) {
+        alice_event event = alice_make_event(ALICE_EVENT_IME_COMPOSITION);
+        alice_push_event(window, &event);
+    }
+}
+
+bool alice_is_text_input_active(const alice_window *window) {
+    return window && window->text_input;
+}
+
+void alice_set_text_input_rect(alice_window *window, int x, int y, int width, int height) {
+    if (!window) return;
+    window->text_rect_x = x;
+    window->text_rect_y = y;
+    window->text_rect_w = width  < 0 ? 0 : width;
+    window->text_rect_h = height < 0 ? 0 : height;
+    alice_backend_text_rect(window);
 }
 
 bool alice_mouse_down(const alice_window *window, int button) {

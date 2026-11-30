@@ -18,6 +18,8 @@ Optional macros:
     ALICE_TEXT_SJIS_BASIC
         only JIS rows 1-8 and NEC row 13 (kana, symbols, Latin, Greek,
         Cyrillic, and box drawing)
+    ALICE_COMPOSITION_MAX
+        bytes kept of an IME composition (default 256)
 
 The generated data (Shift-JIS tables, glyph bitmaps and range tables) is
 all at the very end of this file.
@@ -173,6 +175,38 @@ ALICE_TEXT_API void alice_measure_text(
 ALICE_TEXT_API void alice_measure_text_n(
     const char *text, size_t length,
     const alice_text_style *style, int *width, int *height
+);
+
+ALICE_TEXT_API int alice_text_line_height(const alice_text_style *style);
+
+//// Text input
+
+#ifndef ALICE_COMPOSITION_MAX
+    #define ALICE_COMPOSITION_MAX 256
+#endif
+
+typedef struct alice_composition {
+    char text[ALICE_COMPOSITION_MAX];
+    int cursor;
+    int select_start;
+    int select_length;
+} alice_composition;
+
+typedef struct alice_ime_style {
+    uint32_t underline;
+    uint32_t target_background;
+    uint32_t target_color;
+    uint32_t caret;
+} alice_ime_style;
+
+ALICE_TEXT_API void alice_ime_style_init(alice_ime_style *style);
+ALICE_TEXT_API bool alice_utf8_append(char *buffer, size_t capacity, size_t *length, uint32_t code_point);
+ALICE_TEXT_API bool alice_utf8_pop(char *buffer, size_t *length);
+ALICE_TEXT_API bool alice_text_edit_event(char *buffer, size_t capacity, size_t *length, const alice_event *event);
+ALICE_TEXT_API bool alice_composition_update(alice_composition *composition, const alice_event *event);
+ALICE_TEXT_API int alice_draw_composition(
+    alice_surface *surface, int x, int y, const alice_composition *composition,
+    const alice_text_style *style, const alice_ime_style *ime_style, int *caret_x
 );
 
 #ifdef __cplusplus
@@ -1101,6 +1135,166 @@ void alice_measure_text_n(
 
 void alice_measure_text(const char *text, const alice_text_style *style, int *width, int *height) {
     alice_measure_text_n(text, ALICE_TEXT_NULL_TERMINATED, style, width, height);
+}
+
+////////////////////////////////////////////////////////////
+//   Text input   //////////////////////////////////
+////////////////////////////////////////////
+
+int alice_text_line_height(const alice_text_style *style) {
+    int height = 0;
+    alice_measure_text_n("", 0, style, NULL, &height);
+    return height;
+}
+
+void alice_ime_style_init(alice_ime_style *style) {
+    if (!style)
+        return;
+    style->underline         = 0xFFFFFFFFu;
+    style->target_background = 0xFF3A6EA5u;
+    style->target_color      = 0xFFFFFFFFu;
+    style->caret             = 0xFFFFFFFFu;
+}
+
+bool alice_utf8_append(char *buffer, size_t capacity, size_t *length, uint32_t cp) {
+    char encoded[4];
+    int n;
+
+    if (!buffer || !length)
+        return false;
+    n = alice_utf8_encode(cp, encoded);
+    if (n <= 0 || *length > capacity || capacity - *length < (size_t)n + 1u)
+        return false;
+    memcpy(buffer + *length, encoded, (size_t)n);
+    *length += (size_t)n;
+    buffer[*length] = '\0';
+    return true;
+}
+
+bool alice_utf8_pop(char *buffer, size_t *length) {
+    if (!buffer || !length || *length == 0)
+        return false;
+    *length = (size_t)(alice_utf8_prev(buffer, buffer + *length) - buffer);
+    buffer[*length] = '\0';
+    return true;
+}
+
+bool alice_text_edit_event(char *buffer, size_t capacity, size_t *length, const alice_event *event) {
+    if (!event)
+        return false;
+    if (event->type == ALICE_EVENT_TEXT)
+        return alice_utf8_append(buffer, capacity, length, event->codepoint);
+    if (event->type == ALICE_EVENT_KEY_DOWN && event->key == ALICE_KEY_BACKSPACE)
+        return alice_utf8_pop(buffer, length);
+    return false;
+}
+
+static int alice_text_clamp_range(int value, int low, int high) {
+    return value < low ? low : value > high ? high : value;
+}
+
+bool alice_composition_update(alice_composition *composition, const alice_event *event) {
+    const char *text;
+    size_t length;
+
+    if (!composition || !event || event->type != ALICE_EVENT_IME_COMPOSITION)
+        return false;
+
+    text = event->text ? event->text : "";
+    length = strlen(text);
+    if (length >= ALICE_COMPOSITION_MAX) {
+        length = ALICE_COMPOSITION_MAX - 1;
+        while (length > 0 && ((unsigned char)text[length] & 0xC0u) == 0x80u) {
+            --length;
+        }
+    }
+
+    memcpy(composition->text, text, length);
+    composition->text[length] = '\0';
+
+    composition->cursor
+    =   alice_text_clamp_range(event->cursor, 0, (int)length);
+    composition->select_start
+    =   alice_text_clamp_range(event->select_start, 0, (int)length);
+    composition->select_length
+    =   alice_text_clamp_range(event->select_length, 0, (int)length - composition->select_start);
+    return true;
+}
+
+int alice_draw_composition(
+    alice_surface *surface, int x, int y, const alice_composition *composition,
+    const alice_text_style *style, const alice_ime_style *ime_style, int *caret_x
+) {
+    alice_text_style normal, target;
+    alice_ime_style ime;
+    const char *text;
+    size_t length, bounds[5];
+    size_t count = 0;
+    size_t i, j;
+    size_t cursor, select_start, select_end;
+    int pen = x, caret = x, line_h, thickness;
+
+    if (caret_x) *caret_x = x;
+    if (!surface || !surface->pixels || !composition || !composition->text[0])
+        return x;
+
+    if (style) normal = *style; else alice_text_style_init(&normal);
+    if (ime_style) ime = *ime_style; else alice_ime_style_init(&ime);
+    target = normal;
+    target.draw_background = true;
+    target.background = ime.target_background;
+    target.color = ime.target_color;
+
+    text = composition->text;
+    length = strlen(text);
+    cursor = (size_t)alice_text_clamp_range(composition->cursor, 0, (int)length);
+    select_start = (size_t)alice_text_clamp_range(composition->select_start, 0, (int)length);
+    select_end = select_start + (size_t)alice_text_clamp_range(
+        composition->select_length, 0, (int)(length - select_start));
+
+    bounds[count++] = 0;
+    bounds[count++] = cursor;
+    bounds[count++] = select_start;
+    bounds[count++] = select_end;
+    bounds[count++] = length;
+    for (i = 0; i < count; ++i) {
+        while (bounds[i] > 0 && bounds[i] < length && ((unsigned char)text[bounds[i]] & 0xC0u) == 0x80u) {
+            --bounds[i];
+        }
+    }
+    cursor = bounds[1];
+    select_start = bounds[2];
+    select_end = bounds[3];
+    for (i = 1; i < count; ++i) {
+        size_t v = bounds[i];
+        for (j = i; j > 0 && bounds[j - 1] > v; --j) {
+            bounds[j] = bounds[j - 1];
+        }
+        bounds[j] = v;
+    }
+
+    for (i = 1; i < count; ++i) {
+        size_t from = bounds[i - 1], to = bounds[i];
+        if (to > from) {
+            bool in_target
+            =   select_end > select_start
+            &&  from >= select_start
+            &&  to <= select_end;
+
+            pen = alice_draw_text_n(surface, pen, y, text + from, to - from, in_target ? &target : &normal);
+        }
+        if (to == cursor) caret = pen;
+    }
+
+    line_h = alice_text_line_height(&normal);
+    thickness = normal.scale > 0 ? normal.scale : 1;
+    if (ime.underline >> 24)
+        alice_draw_rect(surface, x, y + line_h - thickness, pen - x, thickness, ime.underline);
+    if (ime.caret >> 24)
+        alice_draw_rect(surface, caret, y, thickness, line_h, ime.caret);
+
+    if (caret_x) *caret_x = caret;
+    return pen;
 }
 
 ////////////////////////////////////////////////////////////
