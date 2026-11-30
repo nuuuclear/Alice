@@ -4501,10 +4501,10 @@ uint32_t alice_get_pixel(const alice_surface *surface, int x, int y) {
 
 // a horizontal run of pixels
 static void alice_span(alice_surface *surface, int64_t start_x, int64_t end_x, int64_t y, uint32_t color) {
-    size_t row_start;
-    int64_t pixel_x;
+    uint32_t *row, *pixel, *end;
+    unsigned alpha = color >> 24;
 
-    if (!surface || !surface->pixels || y < 0 || y >= surface->height)
+    if (!surface || !surface->pixels || alpha == 0 || y < 0 || y >= surface->height)
         return;
     if (start_x < 0)
         start_x = 0;
@@ -4513,9 +4513,14 @@ static void alice_span(alice_surface *surface, int64_t start_x, int64_t end_x, i
     if (start_x > end_x)
         return;
 
-    row_start = (size_t)y * (size_t)surface->width;
-    for (pixel_x = start_x; pixel_x <= end_x; ++pixel_x) {
-        alice_put_pixel(surface, row_start + (size_t)pixel_x, color);
+    row   = surface->pixels + (size_t)y * (size_t)surface->width;
+    pixel = row + start_x;
+    end   = row + end_x + 1;
+
+    if (alpha == 255u) {
+        while (pixel < end) *pixel++ = color;
+    } else {
+        for (; pixel < end; ++pixel) *pixel = alice_blend_pixel(*pixel, color);
     }
 }
 
@@ -4541,73 +4546,132 @@ void alice_draw_rect_outline(alice_surface *surface, int x, int y, int width, in
     }
 }
 
-static void alice_circle_point(alice_surface *surface, int64_t x, int64_t y, uint32_t color) {
-    if (x >= 0 && y >= 0 && x < surface->width && y < surface->height) {
-        alice_put_pixel(surface, (size_t)y * (size_t)surface->width + (size_t)x, color);
+static int64_t alice_isqrt(int64_t n) {
+    uint64_t value, result, bit;
+    if (n <= 0) return 0;
+    value = (uint64_t)n;
+    result = 0;
+    bit = (uint64_t)1 << 62;
+    while (bit > value) bit >>= 2;
+    while (bit) {
+        if (value >= result + bit) {
+            value -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
     }
+    return (int64_t)result;
+}
+
+static bool alice_circle_range(
+    const alice_surface *surface, int center_x, int center_y, int radius,
+    int64_t *limit, int64_t *max_offset, int64_t *first, int64_t *last
+) {
+    int64_t height = surface->height, below, lo, hi;
+    int64_t extent = radius > 0 ? (int64_t)radius - 1 : 0;
+
+    if ((int64_t)center_x + extent < 0 || (int64_t)center_x - extent >= surface->width)
+        return false;
+
+    *limit      = (int64_t)radius * ((int64_t)radius - 1);
+    *max_offset = extent;
+
+    if (center_y < 0)
+        lo = -(int64_t)center_y;
+    else if (center_y >= height)
+        lo = (int64_t)center_y - height + 1;
+    else
+        lo = 0;
+
+    below = height - 1 - (int64_t)center_y;
+    hi = center_y > below ? center_y : below;
+    if (hi > extent) hi = extent;
+
+    if (lo > hi)
+        return false;
+
+    *first = lo;
+    *last  = hi;
+    return true;
 }
 
 void alice_draw_circle(alice_surface *surface, int center_x, int center_y, int radius, uint32_t color) {
-    int64_t offset, reach, radius_squared;
+    int64_t offset, reach, limit, max_offset, first, last, left, right;
+
     if (!surface
     ||  !surface->pixels
     ||  radius < 0
     ||  (color >> 24) == 0
     ) return;
-    
-    radius_squared = (int64_t)radius * radius;
-    reach = radius;
+    if (!alice_circle_range(surface, center_x, center_y, radius, &limit, &max_offset, &first, &last))
+        return;
 
-    for (offset = 0; offset <= radius; ++offset) {
-        int64_t upper_y = (int64_t)center_y - offset;
-        int64_t lower_y = (int64_t)center_y + offset;
-        while (reach > 0 && reach * reach + offset * offset > radius_squared)
+    reach = alice_isqrt(limit - first * first);
+
+    for (offset = first; offset <= last; ++offset) {
+        int64_t remaining = limit - offset * offset;
+        while (reach * reach > remaining)
             --reach;
 
-        if (upper_y >= 0 && upper_y < surface->height)
-            alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x + reach, upper_y, color);
-        if (offset != 0 && lower_y >= 0 && lower_y < surface->height)
-            alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x + reach, lower_y, color);
+        left  = (int64_t)center_x - reach;
+        right = (int64_t)center_x + reach;
+
+        alice_span(surface, left, right, (int64_t)center_y - offset, color);
+        if (offset != 0)
+            alice_span(surface, left, right, (int64_t)center_y + offset, color);
     }
 }
 
 void alice_draw_circle_outline(alice_surface *surface, int center_x, int center_y, int radius, uint32_t color) {
-    int64_t x, y, decision;
+    int64_t limit, max_offset, first, last, offset, reach, next_reach;
+
     if (!surface
     ||  !surface->pixels
     ||  radius < 0
     ||  (color >> 24) == 0
     ) return;
+    if (!alice_circle_range(surface, center_x, center_y, radius, &limit, &max_offset, &first, &last))
+        return;
 
-    x = radius;
-    y = 0;
-    decision = 1 - x;
+    reach = alice_isqrt(limit - first * first);
 
-    while (x >= y) {
+    for (offset = first; offset <= last; ++offset) {
+        int64_t upper_y = (int64_t)center_y - offset;
+        int64_t lower_y = (int64_t)center_y + offset;
+        int64_t start;
 
-        alice_circle_point(surface, (int64_t)center_x + x, (int64_t)center_y + y, color);
-        if (x) alice_circle_point(surface, (int64_t)center_x - x, (int64_t)center_y + y, color);
-        if (y) {
-            alice_circle_point(surface, (int64_t)center_x + x, (int64_t)center_y - y, color);
-            if (x) alice_circle_point(surface, (int64_t)center_x - x, (int64_t)center_y - y, color);
+        while (reach * reach > limit - offset * offset)
+            --reach;
+
+        if (offset < max_offset) {
+            int64_t remaining = limit - (offset + 1) * (offset + 1);
+            next_reach = reach;
+            while (next_reach * next_reach > remaining) {
+                --next_reach;
+            }
+        } else {
+            next_reach = -1;
         }
+    
+        start = next_reach + 1 < reach ? next_reach + 1 : reach;
 
-        if (x != y) {
-            alice_circle_point(surface, (int64_t)center_x + y, (int64_t)center_y + x, color);
-            if (y) alice_circle_point(surface, (int64_t)center_x - y, (int64_t)center_y + x, color);
-            if (x) {
-                alice_circle_point(surface, (int64_t)center_x + y, (int64_t)center_y - x, color);
-                if (y) alice_circle_point(surface, (int64_t)center_x - y, (int64_t)center_y - x, color);
+        if (start == 0) {
+            alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x + reach, upper_y, color);
+            if (offset != 0)
+                alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x + reach, lower_y, color);
+        } else {
+            alice_span(surface, (int64_t)center_x + start, (int64_t)center_x + reach, upper_y, color);
+            alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x - start, upper_y, color);
+            if (offset != 0) {
+                alice_span(surface, (int64_t)center_x + start, (int64_t)center_x + reach, lower_y, color);
+                alice_span(surface, (int64_t)center_x - reach, (int64_t)center_x - start, lower_y, color);
             }
         }
 
-        ++y;
-        if (decision < 0)
-            decision += 2 * y + 1;
-        else {
-            --x;
-            decision += 2 * (y - x) + 1;
-        }
+        reach = next_reach;
+        if (reach < 0) break;
     }
 }
 
