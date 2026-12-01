@@ -528,6 +528,10 @@ struct alice_window {
     char          **dialog_paths;
     int             dialog_count;
 
+    void           *gpu_state;
+    bool          (*gpu_present)(alice_window *window);
+    void          (*gpu_destroy)(alice_window *window);
+
     // backend specific
 #if defined(ALICE_BACKEND_WIN32)
     HWND            hwnd;
@@ -5971,6 +5975,8 @@ void alice_destroy(alice_window *window) {
     for (index = 0; index < window->event_count; ++index)
         alice_event_free_owned(&window->events[(window->event_head + index) % ALICE_EVENT_QUEUE_SIZE]);
     ALICE_FREE(window->polled_string);
+    if (window->gpu_destroy)
+        window->gpu_destroy(window);
     alice_backend_destroy(window);
     ALICE_FREE(window->clipboard_read);
     ALICE_FREE(window->clipboard_text);
@@ -5980,7 +5986,13 @@ void alice_destroy(alice_window *window) {
 }
 
 void alice_present(alice_window *window) {
-    if (window) alice_backend_present(window);
+    if (!window)
+        return;
+    if (window->gpu_present) {
+        window->gpu_present(window);
+        return;
+    }
+    alice_backend_present(window);
 }
 
 bool alice_set_title(alice_window *window, const char *title) {
@@ -6362,24 +6374,18 @@ static uint32_t alice_blend_pixel(uint32_t destination, uint32_t source) {
     unsigned red, green, blue;
 
     if (destination_alpha == 255u) {
-        red = alice_div255(
-            ((source >> 16) & 0xFFu)
-            * source_alpha
-            + ((destination >> 16) & 0xFFu)
-            * inverse
-        );
-        green = alice_div255(
-            ((source >> 8) & 0xFFu)
-            * source_alpha
-            + ((destination >> 8) & 0xFFu)
-            * inverse
-        );
-        blue = alice_div255(
-            (source & 0xFFu)
-            * source_alpha
-            + (destination & 0xFFu)
-            * inverse
-        );
+        uint32_t red_blue
+        =   (source & 0x00FF00FFu) * source_alpha
+        +   (destination & 0x00FF00FFu) * inverse
+        +   0x00800080u;
+        uint32_t green_value
+        =   ((source >> 8) & 0xFFu) * source_alpha
+        +   ((destination >> 8) & 0xFFu) * inverse;
+        red_blue += (red_blue >> 8) & 0x00FF00FFu;
+        red_blue >>= 8;
+        red = (red_blue >> 16) & 0xFFu;
+        blue = red_blue & 0xFFu;
+        green = alice_div255(green_value);
 
         return 0xFF000000u | (red << 16) | (green << 8) | blue;
     }
@@ -6414,12 +6420,57 @@ static void alice_put_pixel(alice_surface *surface, size_t index, uint32_t color
 
 // clear the screen
 void alice_clear(alice_surface *surface, uint32_t color) {
+    size_t row_bytes;
+
     if (!surface || !surface->pixels) return;
-    
-    size_t index, count;
-    count = (size_t)surface->width * (size_t)surface->height;
-    for (index = 0; index < count; ++index) {
-        surface->pixels[index] = color;
+
+    if (surface->width <= 0 || surface->height <= 0
+    ||  (size_t)surface->width > SIZE_MAX / sizeof(uint32_t)
+    ||  surface->pitch < 0
+    ||  (size_t)surface->pitch < (size_t)surface->width * sizeof(uint32_t)
+    ) return;
+
+    row_bytes = (size_t)surface->width * sizeof(uint32_t);
+    if ((size_t)surface->pitch == row_bytes
+    &&  (size_t)surface->height <= SIZE_MAX / row_bytes
+    ) {
+        size_t byte_count = row_bytes * (size_t)surface->height;
+        if (color == 0) {
+            memset(surface->pixels, 0, byte_count);
+        } else {
+            size_t pixel_count = byte_count / sizeof(uint32_t);
+            size_t index;
+            for (index = 0; index < pixel_count; ++index) {
+                surface->pixels[index] = color;
+            }
+        }
+        return;
+    }
+
+    if (color == 0) {
+        int y;
+        for (y = 0; y < surface->height; ++y) {
+            memset(
+                (unsigned char *)surface->pixels + (size_t)y * (size_t)surface->pitch,
+                0,
+                row_bytes
+            );
+        }
+        return;
+    }
+
+    {
+        int y;
+        for (y = 0; y < surface->height; ++y) {
+            uint32_t *row
+            =   (uint32_t *)((unsigned char *)surface->pixels
+            +   (size_t)y * (size_t)surface->pitch);
+
+            int x;
+            for (x = 0; x < surface->width; ++x) {
+                row[x] = color;
+            }
+        }
     }
 }
 
@@ -6521,6 +6572,25 @@ static void alice_draw_line_internal(
     step_y = start_y < end_y ? 1 : -1;
     error = dx + dy;
 
+    if (!thick && (color >> 24) == 255u) {
+        for (;;) {
+            surface->pixels[(size_t)start_y * (size_t)surface->width + (size_t)start_x] = color;
+            if (start_x == end_x && start_y == end_y)
+                break;
+
+            {
+                int64_t twice_error = error * 2;
+                if (twice_error >= dy) {
+                    error += dy; start_x += step_x;
+                }
+                if (twice_error <= dx) {
+                    error += dx; start_y += step_y;
+                }
+            }
+        }
+        return;
+    }
+
     for (;;) {
         if (thick) 
             alice_draw_circle(surface, start_x, start_y, thickness, color);
@@ -6561,10 +6631,12 @@ void alice_draw_line_thick(
     alice_draw_line_internal(surface, start_x, start_y, end_x, end_y, thickness, color, true);
 }
 
-void alice_draw_rect(alice_surface *surface, int x, int y, int width, int height, uint32_t color) {
-    int64_t start_x, start_y, end_x, end_y, pixel_x, pixel_y;
+static void alice_span(alice_surface *surface, int64_t start_x, int64_t end_x, int64_t y, uint32_t color);
 
-    if (!surface || !surface->pixels || width <= 0 || height <= 0)
+void alice_draw_rect(alice_surface *surface, int x, int y, int width, int height, uint32_t color) {
+    int64_t start_x, start_y, end_x, end_y, row;
+
+    if (!surface || !surface->pixels || width <= 0 || height <= 0 || (color >> 24) == 0)
         return;
 
     start_x = x < 0 ? 0 : x;
@@ -6576,11 +6648,8 @@ void alice_draw_rect(alice_surface *surface, int x, int y, int width, int height
     if (end_y > surface->height)
         end_y = surface->height;
 
-    for (pixel_y = start_y; pixel_y < end_y; ++pixel_y) {
-        for (pixel_x = start_x; pixel_x < end_x; ++pixel_x) {
-            alice_put_pixel(surface, (size_t)pixel_y * (size_t)surface->width + (size_t)pixel_x, color);
-        }
-    }
+    for (row = start_y; row < end_y; ++row)
+        alice_span(surface, start_x, end_x - 1, row, color);
 }
 
 uint32_t alice_get_pixel(const alice_surface *surface, int x, int y) {
