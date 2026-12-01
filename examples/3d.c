@@ -5,6 +5,9 @@
 #define ALICE_IMPLEMENTATION
 #include "alice.h"
 
+#define ALICE_CHROMA_IMPLEMENTATION
+#include "alice_chroma.h"
+
 #define WIDTH  300
 #define HEIGHT 300
 
