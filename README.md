@@ -13,6 +13,7 @@ Great for projects such as emulators, demos, or learning.
 - A software renderer with basic graphics API such as rect, circle, or line drawing
 - Timing functions
 - Clipboard
+- File dialogs
 - BMP saving and loading
 - Portable, provides an easily extendable backending system to port it to new platforms
 
