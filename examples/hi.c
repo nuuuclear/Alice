@@ -4,11 +4,17 @@
 #define ALICE_IMPLEMENTATION
 #include "alice.h"
 
+#define ALICE_CHROMA_IMPLEMENTATION
+#include "alice_chroma.h"
+
 #define ALICE_TEXT_IMPLEMENTATION
 #include "alice_text.h"
 
 // build on windows (minGW)
-// gcc examples/hi.c -O2 -flto -I. -luser32 -lgdi32 -mwindows -o hi.exe
+// gcc examples/hi.c -O2 -flto -I. -luser32 -lgdi32 -lshell32 -limm32 -mwindows -o hi.exe
+
+// build on linux
+// gcc examples/hi.c -O2 -I. -o hi -lX11 -lm
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 
@@ -21,14 +27,15 @@ void draw_wavey_string(
 
 const char* strings[] = {
     "Hi, I'm Alice!",
-    "はい、アリスです！"
+    "はい、アリスです！",
+    "Привет, я Алиса!"
 };
 
 int main(void) {
     alice_config config = {
         .title = "Hi, I'm Alice!",
-        .width      = 120,
-        .height     = 40,
+        .width      = 160,
+        .height     = 50,
         .scale      = 2,
         .resizable  = true,
         .stretch    = false
@@ -45,6 +52,7 @@ int main(void) {
     style.font = alice_font_builtin();
 
     float hue = 0;
+    int row_gap = 12;
 
     bool running = true;
     while (running) {
@@ -62,7 +70,7 @@ int main(void) {
         // drawing
         alice_clear(screen, alice_darken(alice_hue((uint16_t)hue), 0.5));
 
-        uint16_t current_y = 10;
+        uint16_t current_y = 8;
         for (size_t i = 0; i < ARRAY_SIZE(strings); i++) {
             int width = 0;
             alice_measure_text(strings[i], &style, &width, 0);
@@ -74,7 +82,7 @@ int main(void) {
             style.color = 0xFFFFFFFF;
             draw_wavey_string(screen, x_pos, current_y, strings[i], &style);
 
-            current_y += 10;
+            current_y += row_gap;
         }
 
         alice_present(window);
@@ -101,7 +109,7 @@ void draw_wavey_string(
     const alice_text_style *style
 ) {
     float amp   = 2.0f;
-    float speed = 6.0f;
+    float speed = 20.0f;
 
     int cursor_x = 0;
     int char_index = 0;
@@ -114,7 +122,7 @@ void draw_wavey_string(
             character[b] = text[i + b];
         }
 
-        float offset_y = sinf((char_index * speed) + (alice_time() / 600.0f)) * amp;
+        float offset_y = sinf((char_index * speed) + (alice_time() / 200.0f)) * amp;
 
         alice_draw_text(surface, x + cursor_x, y + (int)roundf(offset_y), character, style);
 
