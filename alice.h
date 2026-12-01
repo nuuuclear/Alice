@@ -62,6 +62,7 @@ Optional macros (before the implementation include):
 
 #define ALICE_HAS_TEXT_INPUT 1
 #define ALICE_HAS_CLIPBOARD 1
+#define ALICE_HAS_FILE_DIALOG 1
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -239,6 +240,25 @@ ALICE_API void alice_set_text_input_rect(alice_window *window, int x, int y, int
 ALICE_API bool alice_set_clipboard(alice_window *window, const char *text);
 ALICE_API const char *alice_get_clipboard(alice_window *window);
 
+//// file dialogs
+
+typedef struct alice_file_filter {
+    const char *name;
+    const char *extensions;
+} alice_file_filter;
+
+typedef struct alice_file_dialog {
+    const char *title;
+    const char *default_path;
+    const alice_file_filter *filters;
+    int filter_count;
+} alice_file_dialog;
+
+ALICE_API const char *alice_open_file_dialog(alice_window *window, const alice_file_dialog *options);
+ALICE_API const char *const *alice_open_files_dialog(alice_window *window, const alice_file_dialog *options, int *count);
+ALICE_API const char *alice_save_file_dialog(alice_window *window, const alice_file_dialog *options);
+ALICE_API const char *alice_folder_dialog(alice_window *window, const alice_file_dialog *options);
+
 //// event
 
 ALICE_API bool alice_poll_event(alice_window *window, alice_event *event);
@@ -404,6 +424,10 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
         #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+    #if defined(ALICE_BACKEND_SDL2)
+        #include <commdlg.h>
+        #include <shlobj.h>
+    #endif
 #endif
 
 #if defined(ALICE_BACKEND_WIN32)
@@ -412,6 +436,8 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
     #endif
     #include <windows.h>
     #include <shellapi.h>
+    #include <commdlg.h>
+    #include <shlobj.h>
     #include <imm.h>
     #if defined(_MSC_VER)
         #pragma comment(lib, "imm32.lib")
@@ -445,10 +471,25 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
     #endif
 #endif
 
+#if !defined(_WIN32) && (defined(ALICE_BACKEND_X11) || defined(ALICE_BACKEND_SDL2))
+    #include <unistd.h>
+    #include <fcntl.h>
+    #include <signal.h>
+    #include <sys/select.h>
+    #include <sys/wait.h>
+#endif
+#if !defined(_WIN32)
+    #include <sys/stat.h>
+#endif
+
 // generic window state
 
 #define ALICE_EVENT_QUEUE_SIZE 512u
 #define ALICE_MAX_WINDOW_SIDE  32767
+
+#if defined(ALICE_BACKEND_X11)
+struct alice_x_preedit_char { uint32_t codepoint; bool target; };
+#endif
 
 struct alice_window {
     int             scale;
@@ -483,6 +524,9 @@ struct alice_window {
 
     char           *clipboard_text;
     char           *clipboard_read;
+
+    char          **dialog_paths;
+    int             dialog_count;
 
     // backend specific
 #if defined(ALICE_BACKEND_WIN32)
@@ -537,7 +581,7 @@ struct alice_window {
     XIC             ic;
     XIMCallback     im_destroy_cb;
     XIMCallback     ic_callbacks[5];
-    struct alice_x_preedit_char { uint32_t codepoint; bool target; } *preedit;
+    struct alice_x_preedit_char *preedit;
     int             preedit_length, preedit_capacity, preedit_caret;
 #if defined(ALICE_X11_SHM)
     XShmSegmentInfo shm;
@@ -573,6 +617,17 @@ static void alice_backend_text_rect(alice_window *window);
 
 static bool alice_backend_clipboard_set(alice_window *window, const char *text);
 static char *alice_backend_clipboard_get(alice_window *window);
+
+typedef enum alice_dialog_kind {
+    ALICE_DIALOG_OPEN,
+    ALICE_DIALOG_SAVE,
+    ALICE_DIALOG_FOLDER
+} alice_dialog_kind;
+
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+);
 
 static void alice_update_viewport(alice_window *window);
 
@@ -1042,6 +1097,865 @@ static ALICE_UNUSED void alice_release_all(alice_window *window) {
     }
 }
 
+////////////////////////////////////////////////////////////
+//   File dialogs   ////////////////////////////////
+////////////////////////////////////////////
+
+typedef struct alice_path_list {
+    char **items;
+    int count;
+    int capacity;
+} alice_path_list;
+
+static ALICE_UNUSED bool alice_path_list_push(alice_path_list *list, char *path) {
+    if (!path)
+        return false;
+    if (list->count + 1 >= list->capacity) {
+        int capacity = list->capacity ? list->capacity * 2 : 8;
+        char **items = (char **)ALICE_CALLOC((size_t)capacity, sizeof(char *));
+        if (!items) {
+            ALICE_FREE(path);
+            return false;
+        }
+        if (list->count)
+            memcpy(items, list->items, (size_t)list->count * sizeof(char *));
+        ALICE_FREE(list->items);
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = path;
+    return true;
+}
+
+static void alice_dialog_free_list(char **paths) {
+    int index;
+    if (!paths)
+        return;
+    for (index = 0; paths[index]; ++index)
+        ALICE_FREE(paths[index]);
+    ALICE_FREE(paths);
+}
+
+static ALICE_UNUSED int alice_path_list_finish(alice_path_list *list, char ***paths) {
+    if (list->count == 0) {
+        ALICE_FREE(list->items);
+        *paths = NULL;
+        return 0;
+    }
+    *paths = list->items;
+    return list->count;
+}
+
+static ALICE_UNUSED bool alice_path_is_dir(const char *path) {
+#if defined(_WIN32)
+    int count = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    wchar_t *wide;
+    DWORD attributes;
+
+    if (count <= 0)
+        return false;
+    wide = (wchar_t *)ALICE_MALLOC((size_t)count * sizeof(wchar_t));
+    if (!wide)
+        return false;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, count);
+    attributes = GetFileAttributesW(wide);
+    ALICE_FREE(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+static ALICE_UNUSED void alice_split_default_path(const char *path, char **dir, char **name) {
+    size_t length, cut;
+    bool found = false;
+
+    *dir = NULL;
+    *name = NULL;
+    if (!path || !path[0])
+        return;
+    if (alice_path_is_dir(path)) {
+        *dir = alice_copy_string(path);
+        return;
+    }
+    length = strlen(path);
+    for (cut = length; cut > 0; --cut) {
+        char c = path[cut - 1];
+        if (c == '/'
+#if defined(_WIN32)
+        ||  c == '\\'
+#endif
+        ) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        *name = alice_copy_string(path);
+        return;
+    }
+    if (cut < length)
+        *name = alice_copy_string(path + cut);
+    if (cut > 1 && path[cut - 2] != ':')
+        cut -= 1;
+    *dir = (char *)ALICE_MALLOC(cut + 1u);
+    if (*dir) {
+        memcpy(*dir, path, cut);
+        (*dir)[cut] = 0;
+    }
+}
+
+static ALICE_UNUSED bool alice_next_extension(const char **cursor, char *out, size_t capacity) {
+    const char *c = *cursor;
+    size_t length = 0;
+
+    while (*c == ';' || *c == ',' || *c == ' ')
+        ++c;
+    if (!*c) {
+        *cursor = c;
+        return false;
+    }
+    while (*c == '*')
+        ++c;
+    if (*c == '.')
+        ++c;
+    while (*c && *c != ';' && *c != ',' && *c != ' ') {
+        if (length + 1 < capacity)
+            out[length++] = *c;
+        ++c;
+    }
+    if (length == 0)
+        out[length++] = '*';
+    out[length] = 0;
+    *cursor = c;
+    return true;
+}
+
+#if defined(_WIN32) && (defined(ALICE_BACKEND_WIN32) || defined(ALICE_BACKEND_SDL2))
+
+static wchar_t *alice_win_utf8_to_wide(const char *text, int length) {
+    int count = MultiByteToWideChar(CP_UTF8, 0, text, length, NULL, 0);
+    wchar_t *wide;
+
+    if (count <= 0)
+        return NULL;
+    wide = (wchar_t *)ALICE_MALLOC(((size_t)count + 1u) * sizeof(wchar_t));
+    if (!wide)
+        return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, text, length, wide, count) <= 0) {
+        ALICE_FREE(wide);
+        return NULL;
+    }
+    wide[count] = 0;
+    return wide;
+}
+
+static char *alice_win_wide_to_utf8(const wchar_t *wide, int units) {
+    int size = WideCharToMultiByte(CP_UTF8, 0, wide, units, NULL, 0, NULL, NULL);
+    char *utf8;
+
+    if (size <= 0)
+        return NULL;
+    utf8 = (char *)ALICE_MALLOC((size_t)size + 1u);
+    if (!utf8)
+        return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, units, utf8, size, NULL, NULL) <= 0) {
+        ALICE_FREE(utf8);
+        return NULL;
+    }
+    utf8[size] = 0;
+    return utf8;
+}
+
+static wchar_t *alice_win_filter_string(const alice_file_dialog *options, wchar_t default_ext[4]) {
+    static const char all_files[] = "All files";
+    size_t capacity = sizeof(all_files) + 16u, used = 0;
+    char *buffer;
+    wchar_t *wide;
+    int index;
+
+    for (index = 0; index < options->filter_count && options->filters; ++index) {
+        const alice_file_filter *filter = &options->filters[index];
+
+        capacity
+        +=  (filter->name ? strlen(filter->name) : 0)
+        +   3u
+        *   (filter->extensions ? strlen(filter->extensions) : 0)
+        +   16u;
+    }
+
+    buffer = (char *)ALICE_MALLOC(capacity);
+    if (!buffer) return NULL;
+
+    for (index = 0; index < options->filter_count && options->filters; ++index) {
+        const alice_file_filter *filter = &options->filters[index];
+        const char *extensions = filter->extensions ? filter->extensions : "";
+        const char *label = filter->name && filter->name[0] ? filter->name : extensions;
+        const char *cursor = extensions;
+        char token[64];
+        bool first = true;
+
+        memcpy(buffer + used, label, strlen(label));
+        used += strlen(label);
+        buffer[used++] = 0;
+
+        while (alice_next_extension(&cursor, token, sizeof(token))) {
+            size_t length = strlen(token);
+
+            if (!first)
+                buffer[used++] = ';';
+            if (token[0] == '*' && !token[1]) {
+                memcpy(buffer + used, "*.*", 3);
+                used += 3;
+            } else {
+                buffer[used++] = '*';
+                buffer[used++] = '.';
+                memcpy(buffer + used, token, length);
+                used += length;
+                if (index == 0 && first && length <= 3 && !default_ext[0]) {
+                    size_t k;
+                    for (k = 0; k < length; ++k)
+                        default_ext[k] = (wchar_t)(unsigned char)token[k];
+                    default_ext[length] = 0;
+                }
+            }
+            first = false;
+        }
+        if (first) {
+            memcpy(buffer + used, "*.*", 3);
+            used += 3;
+        }
+        buffer[used++] = 0;
+    }
+
+    memcpy(buffer + used, all_files, sizeof(all_files));
+    used += sizeof(all_files);
+    memcpy(buffer + used, "*.*", 3);
+    used += 3;
+    buffer[used++] = 0;
+    buffer[used++] = 0;
+
+    wide = alice_win_utf8_to_wide(buffer, (int)used);
+    ALICE_FREE(buffer);
+    return wide;
+}
+
+typedef BOOL    (WINAPI *alice_win_ofn_fn)(LPOPENFILENAMEW);
+typedef HRESULT (WINAPI *alice_win_coinit_fn)(LPVOID, DWORD);
+typedef void    (WINAPI *alice_win_couninit_fn)(void);
+typedef void    (WINAPI *alice_win_cofree_fn)(LPVOID);
+
+static int CALLBACK alice_win_browse_callback(HWND hwnd, UINT message, LPARAM param, LPARAM data) {
+    (void)param;
+    if (message == BFFM_INITIALIZED && data)
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, data);
+    return 0;
+}
+
+static int alice_win_file_dialog(
+    HWND owner, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+    alice_path_list list;
+    wchar_t *title = NULL, *dir = NULL, *name = NULL;
+    char *dir_utf8 = NULL, *name_utf8 = NULL;
+
+    memset(&list, 0, sizeof(list));
+    *paths = NULL;
+
+    if (options->title && options->title[0])
+        title = alice_win_utf8_to_wide(options->title, -1);
+    alice_split_default_path(options->default_path, &dir_utf8, &name_utf8);
+    if (dir_utf8)
+        dir = alice_win_utf8_to_wide(dir_utf8, -1);
+    if (name_utf8)
+        name = alice_win_utf8_to_wide(name_utf8, -1);
+
+    if (kind == ALICE_DIALOG_FOLDER) {
+        HMODULE ole = LoadLibraryW(L"ole32.dll");
+        alice_win_coinit_fn co_init = ole ? (alice_win_coinit_fn)(void (*)(void))GetProcAddress(ole, "CoInitializeEx") : NULL;
+        alice_win_couninit_fn co_uninit = ole ? (alice_win_couninit_fn)(void (*)(void))GetProcAddress(ole, "CoUninitialize") : NULL;
+        alice_win_cofree_fn co_free = ole ? (alice_win_cofree_fn)(void (*)(void))GetProcAddress(ole, "CoTaskMemFree") : NULL;
+        HRESULT init_result = E_FAIL;
+        wchar_t display[MAX_PATH], chosen[MAX_PATH];
+        BROWSEINFOW info;
+        LPITEMIDLIST item;
+
+        if (co_init)
+            init_result = co_init(NULL, 0x2 /* COINIT_APARTMENTTHREADED */);
+
+        memset(&info, 0, sizeof(info));
+        info.hwndOwner = owner;
+        info.pszDisplayName = display;
+        info.lpszTitle = title;
+        info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        if (dir) {
+            info.lpfn = alice_win_browse_callback;
+            info.lParam = (LPARAM)dir;
+        }
+        item = SHBrowseForFolderW(&info);
+        if (item) {
+            if (SHGetPathFromIDListW(item, chosen))
+                alice_path_list_push(&list, alice_win_wide_to_utf8(chosen, -1));
+            if (co_free)
+                co_free(item);
+        }
+        if (SUCCEEDED(init_result) && co_uninit)
+            co_uninit();
+    } else {
+        HMODULE module = LoadLibraryW(L"comdlg32.dll");
+        alice_win_ofn_fn function = module
+            ? (alice_win_ofn_fn)(void (*)(void))GetProcAddress(module, kind == ALICE_DIALOG_SAVE ? "GetSaveFileNameW" : "GetOpenFileNameW")
+            : NULL;
+        const DWORD capacity = 65536u;
+        wchar_t default_ext[4] = { 0, 0, 0, 0 };
+        wchar_t *filter, *buffer;
+        OPENFILENAMEW ofn;
+
+        if (function) {
+            buffer = (wchar_t *)ALICE_CALLOC(capacity, sizeof(wchar_t));
+            filter = alice_win_filter_string(options, default_ext);
+            if (buffer && filter) {
+                if (name) {
+                    size_t length = (size_t)lstrlenW(name);
+                    if (length > MAX_PATH)
+                        length = MAX_PATH;
+                    memcpy(buffer, name, length * sizeof(wchar_t));
+                }
+
+                memset(&ofn, 0, sizeof(ofn));
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = owner;
+                ofn.lpstrFilter = filter;
+                ofn.nFilterIndex = 1;
+                ofn.lpstrFile = buffer;
+                ofn.nMaxFile = capacity;
+                ofn.lpstrInitialDir = dir;
+                ofn.lpstrTitle = title;
+                ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_ENABLESIZING;
+                if (kind == ALICE_DIALOG_SAVE) {
+                    ofn.Flags |= OFN_OVERWRITEPROMPT;
+                    if (default_ext[0])
+                        ofn.lpstrDefExt = default_ext;
+                } else {
+                    ofn.Flags |= OFN_FILEMUSTEXIST;
+                    if (multiple)
+                        ofn.Flags |= OFN_ALLOWMULTISELECT;
+                }
+
+                if (function(&ofn)) {
+                    size_t first = (size_t)lstrlenW(buffer);
+
+                    if (kind == ALICE_DIALOG_OPEN && multiple && buffer[first + 1]) {
+                        const wchar_t *file = buffer + first + 1;
+                        bool has_slash = first > 0 && (buffer[first - 1] == L'\\' || buffer[first - 1] == L'/');
+
+                        while (*file) {
+                            size_t length = (size_t)lstrlenW(file);
+                            size_t total = first + (has_slash ? 0u : 1u) + length;
+                            wchar_t *full = (wchar_t *)ALICE_MALLOC((total + 1u) * sizeof(wchar_t));
+
+                            if (full) {
+                                memcpy(full, buffer, first * sizeof(wchar_t));
+                                if (!has_slash)
+                                    full[first] = L'\\';
+                                memcpy(full + first + (has_slash ? 0u : 1u), file, length * sizeof(wchar_t));
+                                full[total] = 0;
+                                alice_path_list_push(&list, alice_win_wide_to_utf8(full, -1));
+                                ALICE_FREE(full);
+                            }
+                            file += length + 1u;
+                        }
+                    } else {
+                        alice_path_list_push(&list, alice_win_wide_to_utf8(buffer, -1));
+                    }
+                }
+            }
+            ALICE_FREE(buffer);
+            ALICE_FREE(filter);
+        }
+    }
+
+    ALICE_FREE(title);
+    ALICE_FREE(dir);
+    ALICE_FREE(name);
+    ALICE_FREE(dir_utf8);
+    ALICE_FREE(name_utf8);
+    return alice_path_list_finish(&list, paths);
+}
+
+#elif !defined(_WIN32) && (defined(ALICE_BACKEND_X11) || defined(ALICE_BACKEND_SDL2))
+
+typedef struct alice_args {
+    char **items;
+    int count;
+    int capacity;
+    bool failed;
+} alice_args;
+
+static void alice_args_add(alice_args *args, const char *prefix, const char *text, const char *suffix) {
+    size_t a = prefix ? strlen(prefix) : 0u, b = text ? strlen(text) : 0u, c = suffix ? strlen(suffix) : 0u;
+    char *copy;
+
+    if (args->failed)
+        return;
+    if (args->count + 2 > args->capacity) {
+        int capacity = args->capacity ? args->capacity * 2 : 32;
+        char **items = (char **)ALICE_CALLOC((size_t)capacity, sizeof(char *));
+        if (!items) {
+            args->failed = true;
+            return;
+        }
+        if (args->count)
+            memcpy(items, args->items, (size_t)args->count * sizeof(char *));
+        ALICE_FREE(args->items);
+        args->items = items;
+        args->capacity = capacity;
+    }
+    copy = (char *)ALICE_MALLOC(a + b + c + 1u);
+    if (!copy) {
+        args->failed = true;
+        return;
+    }
+    if (a) memcpy(copy, prefix, a);
+    if (b) memcpy(copy + a, text, b);
+    if (c) memcpy(copy + a + b, suffix, c);
+    copy[a + b + c] = 0;
+    args->items[args->count++] = copy;
+    args->items[args->count] = NULL;
+}
+
+static void alice_args_free(alice_args *args) {
+    int index;
+    for (index = 0; index < args->count; ++index)
+        ALICE_FREE(args->items[index]);
+    ALICE_FREE(args->items);
+    memset(args, 0, sizeof(*args));
+}
+
+static void alice_append_text(char *dst, size_t capacity, const char *text) {
+    size_t used = strlen(dst), length = strlen(text);
+    if (used + length + 1u > capacity)
+        return;
+    memcpy(dst + used, text, length + 1u);
+}
+
+static ALICE_UNUSED void alice_glob_list(char *out, size_t capacity, const char *extensions, bool both_cases) {
+    const char *cursor = extensions ? extensions : "";
+    char token[64];
+
+    out[0] = 0;
+    while (alice_next_extension(&cursor, token, sizeof(token))) {
+        char piece[300];
+        size_t length = 0, index;
+
+        if (out[0])
+            alice_append_text(out, capacity, " ");
+        if (token[0] == '*' && !token[1]) {
+            alice_append_text(out, capacity, "*");
+            continue;
+        }
+        piece[length++] = '*';
+        piece[length++] = '.';
+        for (index = 0; token[index]; ++index) {
+            char c = token[index];
+            bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+            if (both_cases && letter) {
+                piece[length++] = '[';
+                piece[length++] = (char)(c | 0x20);
+                piece[length++] = (char)(c & ~0x20);
+                piece[length++] = ']';
+            } else {
+                piece[length++] = c;
+            }
+        }
+        piece[length] = 0;
+        alice_append_text(out, capacity, piece);
+    }
+}
+
+static int alice_posix_run(alice_window *window, alice_args *args, int x_fd, char **output) {
+    const size_t limit = 4u * 1024u * 1024u;
+    size_t length = 0, capacity = 0;
+    char *buffer = NULL;
+    int fds[2], exec_fds[2], status = 0;
+    bool exited = false;
+    pid_t pid;
+
+    *output = NULL;
+    if (args->failed || !args->count || pipe(fds) != 0)
+        return -1;
+
+    if (pipe(exec_fds) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    fcntl(exec_fds[1], F_SETFD, FD_CLOEXEC);
+
+    pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        close(exec_fds[0]);
+        close(exec_fds[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        char failed_byte = 1;
+        int null_fd = open("/dev/null", O_RDWR);
+        dup2(fds[1], 1);
+        if (null_fd >= 0) {
+            dup2(null_fd, 0);
+            dup2(null_fd, 2);
+            if (null_fd > 2)
+                close(null_fd);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        close(exec_fds[0]);
+        execvp(args->items[0], args->items);
+        if (write(exec_fds[1], &failed_byte, 1) < 0) { }
+        _exit(127);
+    }
+
+    close(fds[1]);
+    close(exec_fds[1]);
+    {
+        char got_byte;
+        ssize_t got;
+        do {
+            got = read(exec_fds[0], &got_byte, 1);
+        } while (got < 0 && errno == EINTR);
+        close(exec_fds[0]);
+        if (got > 0) {
+            close(fds[0]);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            return 127;
+        }
+    }
+
+    for (;;) {
+        fd_set set;
+        struct timeval wait;
+        int maxfd = fds[0], ready;
+
+        FD_ZERO(&set);
+        FD_SET(fds[0], &set);
+        if (x_fd >= 0) {
+            FD_SET(x_fd, &set);
+            if (x_fd > maxfd)
+                maxfd = x_fd;
+        }
+        wait.tv_sec = 0;
+        wait.tv_usec = 50000;
+        ready = select(maxfd + 1, &set, NULL, NULL, x_fd >= 0 ? &wait : NULL);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (x_fd >= 0)
+            alice_backend_pump(window);
+        if (ready > 0 && FD_ISSET(fds[0], &set)) {
+            char chunk[1024];
+            ssize_t got = read(fds[0], chunk, sizeof(chunk));
+
+            if (got > 0) {
+                if (length + (size_t)got + 1u > capacity && capacity < limit) {
+                    size_t grown = capacity ? capacity * 2u : 2048u;
+                    char *bigger = (char *)ALICE_MALLOC(grown);
+                    if (bigger) {
+                        if (length)
+                            memcpy(bigger, buffer, length);
+                        ALICE_FREE(buffer);
+                        buffer = bigger;
+                        capacity = grown;
+                    }
+                }
+                if (buffer && length + (size_t)got + 1u <= capacity) {
+                    memcpy(buffer + length, chunk, (size_t)got);
+                    length += (size_t)got;
+                }
+            } else if (got == 0) {
+                break;
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+    }
+    close(fds[0]);
+    for (;;) {
+        pid_t result = waitpid(pid, &status, 0);
+        if (result == pid) {
+            exited = true;
+            break;
+        }
+        if (result < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+
+    if (buffer)
+        buffer[length] = 0;
+    *output = buffer;
+    if (exited)
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    return buffer && buffer[0] ? 0 : 1;
+}
+
+static int alice_parse_lines(char *text, bool multiple, char ***paths) {
+    alice_path_list list;
+    char *line = text;
+
+    memset(&list, 0, sizeof(list));
+    while (text && *line && (multiple || list.count == 0)) {
+        char *end = strchr(line, '\n');
+        size_t length = end ? (size_t)(end - line) : strlen(line);
+
+        if (length && line[length - 1] == '\r')
+            --length;
+        if (length) {
+            char *copy = (char *)ALICE_MALLOC(length + 1u);
+            if (copy) {
+                memcpy(copy, line, length);
+                copy[length] = 0;
+                alice_path_list_push(&list, copy);
+            }
+        }
+        if (!end)
+            break;
+        line = end + 1;
+    }
+    return alice_path_list_finish(&list, paths);
+}
+
+#if defined(__APPLE__)
+
+static void alice_osascript_args(alice_args *args, alice_dialog_kind kind, bool multiple, const alice_file_dialog *options) {
+    char *dir = NULL, *name = NULL;
+    char command[320], extensions[1024];
+    int index;
+
+    alice_split_default_path(options->default_path, &dir, &name);
+    extensions[0] = 0;
+    for (index = 0; kind == ALICE_DIALOG_OPEN && options->filters && index < options->filter_count; ++index) {
+        const char *cursor = options->filters[index].extensions ? options->filters[index].extensions : "";
+        char token[64];
+
+        while (alice_next_extension(&cursor, token, sizeof(token))) {
+            if (token[0] == '*' && !token[1]) {
+                extensions[0] = 0;
+                index = options->filter_count;
+                break;
+            }
+            if (extensions[0])
+                alice_append_text(extensions, sizeof(extensions), ",");
+            alice_append_text(extensions, sizeof(extensions), token);
+        }
+    }
+
+    alice_args_add(args, NULL, "osascript", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "on run argv", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set theTitle to item 1 of argv", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set theDir to item 2 of argv", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set theName to item 3 of argv", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set theExts to item 4 of argv", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set AppleScript's text item delimiters to \",\"", NULL);
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set extList to text items of theExts", NULL);
+
+    if (kind == ALICE_DIALOG_SAVE)
+        strcpy(command, "set r to choose file name with prompt theTitle");
+    else if (kind == ALICE_DIALOG_FOLDER)
+        strcpy(command, "set r to choose folder with prompt theTitle");
+    else
+        strcpy(command, "set r to choose file with prompt theTitle");
+    if (kind == ALICE_DIALOG_SAVE && name)
+        alice_append_text(command, sizeof(command), " default name theName");
+    if (dir)
+        alice_append_text(command, sizeof(command), " default location (POSIX file theDir as alias)");
+    if (kind == ALICE_DIALOG_OPEN && extensions[0])
+        alice_append_text(command, sizeof(command), " of type extList");
+    if (kind == ALICE_DIALOG_OPEN && multiple)
+        alice_append_text(command, sizeof(command), " with multiple selections allowed");
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, command, NULL);
+
+    if (kind == ALICE_DIALOG_OPEN && multiple) {
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set out to \"\"", NULL);
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "repeat with f in r", NULL);
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "set out to out & POSIX path of (contents of f) & linefeed", NULL);
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "end repeat", NULL);
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "return out", NULL);
+    } else {
+        alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "return POSIX path of r", NULL);
+    }
+    alice_args_add(args, NULL, "-e", NULL); alice_args_add(args, NULL, "end run", NULL);
+
+    alice_args_add(args, options->title && options->title[0] == '-' ? " " : NULL, options->title ? options->title : "", NULL);
+    alice_args_add(args, NULL, dir ? dir : "", NULL);
+    alice_args_add(args, name && name[0] == '-' ? " " : NULL, name ? name : "", NULL);
+    alice_args_add(args, NULL, extensions, NULL);
+
+    ALICE_FREE(dir);
+    ALICE_FREE(name);
+}
+
+#else /* zenity / kdialog */
+
+static void alice_zenity_args(
+    alice_args *args, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, unsigned long attach
+) {
+    int index;
+
+    alice_args_add(args, NULL, "zenity", NULL);
+    alice_args_add(args, NULL, "--file-selection", NULL);
+    if (options->title && options->title[0])
+        alice_args_add(args, "--title=", options->title, NULL);
+
+    if (kind == ALICE_DIALOG_SAVE) {
+        alice_args_add(args, NULL, "--save", NULL);
+        alice_args_add(args, NULL, "--confirm-overwrite", NULL);
+    } else if (kind == ALICE_DIALOG_FOLDER) {
+        alice_args_add(args, NULL, "--directory", NULL);
+    } else if (multiple) {
+        alice_args_add(args, NULL, "--multiple", NULL);
+        alice_args_add(args, NULL, "--separator=\n", NULL);
+    }
+
+    if (options->default_path && options->default_path[0]) {
+        size_t length = strlen(options->default_path);
+        bool slash = options->default_path[length - 1] != '/' && alice_path_is_dir(options->default_path);
+
+        alice_args_add(args, "--filename=", options->default_path, slash ? "/" : NULL);
+    }
+
+    if (attach) {
+        char id[32];
+        snprintf(id, sizeof(id), "%lu", attach);
+        alice_args_add(args, NULL, "--modal", NULL);
+        alice_args_add(args, "--attach=", id, NULL);
+    }
+
+    if (kind != ALICE_DIALOG_FOLDER && options->filters && options->filter_count > 0) {
+        for (index = 0; index < options->filter_count; ++index) {
+            const alice_file_filter *filter = &options->filters[index];
+            char globs[1024], entry[2200];
+
+            alice_glob_list(globs, sizeof(globs), filter->extensions, true);
+            entry[0] = 0;
+            alice_append_text(entry, sizeof(entry), filter->name && filter->name[0] ? filter->name : globs);
+            alice_append_text(entry, sizeof(entry), " | ");
+            alice_append_text(entry, sizeof(entry), globs);
+            alice_args_add(args, "--file-filter=", entry, NULL);
+        }
+        alice_args_add(args, NULL, "--file-filter=All files | *", NULL);
+    }
+}
+
+static void alice_kdialog_args(
+    alice_args *args, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, unsigned long attach
+) {
+    bool filtered = kind != ALICE_DIALOG_FOLDER && options->filters && options->filter_count > 0;
+    char filters[4096];
+    int index;
+
+    alice_args_add(args, NULL, "kdialog", NULL);
+    if (attach) {
+        char id[32];
+        snprintf(id, sizeof(id), "%lu", attach);
+        alice_args_add(args, NULL, "--attach", NULL);
+        alice_args_add(args, NULL, id, NULL);
+    }
+    if (options->title && options->title[0]) {
+        alice_args_add(args, NULL, "--title", NULL);
+        alice_args_add(args, NULL, options->title, NULL);
+    }
+    alice_args_add(args, NULL,
+        kind == ALICE_DIALOG_SAVE ? "--getsavefilename"
+        : kind == ALICE_DIALOG_FOLDER ? "--getexistingdirectory" : "--getopenfilename", NULL);
+
+    if (options->default_path && options->default_path[0])
+        alice_args_add(args, NULL, options->default_path, NULL);
+    else if (filtered)
+        alice_args_add(args, NULL, ".", NULL);
+
+    if (filtered) {
+        filters[0] = 0;
+        for (index = 0; index < options->filter_count; ++index) {
+            const alice_file_filter *filter = &options->filters[index];
+            char globs[1024];
+
+            alice_glob_list(globs, sizeof(globs), filter->extensions, false);
+            alice_append_text(filters, sizeof(filters), globs);
+            alice_append_text(filters, sizeof(filters), "|");
+            alice_append_text(filters, sizeof(filters), filter->name && filter->name[0] ? filter->name : globs);
+            alice_append_text(filters, sizeof(filters), "\n");
+        }
+        alice_append_text(filters, sizeof(filters), "*|All files");
+        alice_args_add(args, NULL, filters, NULL);
+    }
+    if (kind == ALICE_DIALOG_OPEN && multiple) {
+        alice_args_add(args, NULL, "--multiple", NULL);
+        alice_args_add(args, NULL, "--separate-output", NULL);
+    }
+}
+
+#endif /* __APPLE__ */
+
+static int alice_posix_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, unsigned long attach, int x_fd,
+    char ***paths
+) {
+    char *output = NULL;
+    int status = -1;
+
+    *paths = NULL;
+#if defined(__APPLE__)
+    {
+        alice_args args;
+        memset(&args, 0, sizeof(args));
+        alice_osascript_args(&args, kind, multiple, options);
+        status = alice_posix_run(window, &args, x_fd, &output);
+        alice_args_free(&args);
+    }
+#else
+    {
+        const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+        bool kde = desktop && strstr(desktop, "KDE") != NULL;
+        int attempt;
+
+        for (attempt = 0; attempt < 2; ++attempt) {
+            alice_args args;
+            memset(&args, 0, sizeof(args));
+            if ((attempt == 0) == kde)
+                alice_kdialog_args(&args, kind, multiple, options, attach);
+            else
+                alice_zenity_args(&args, kind, multiple, options, attach);
+            ALICE_FREE(output);
+            output = NULL;
+            status = alice_posix_run(window, &args, x_fd, &output);
+            alice_args_free(&args);
+            if (status != 127 && status != -1)
+                break;
+        }
+    }
+#endif
+    {
+        int count = status == 0 && output ? alice_parse_lines(output, multiple, paths) : 0;
+        ALICE_FREE(output);
+        return count;
+    }
+}
+
+#endif /* dialog backends */
+
 #if defined(ALICE_BACKEND_NONE)
 
 static bool alice_backend_create(alice_window *window, const alice_config *config) {
@@ -1069,6 +1983,18 @@ static bool alice_backend_clipboard_set(alice_window *window, const char *text) 
 }
 static char *alice_backend_clipboard_get(alice_window *window) {
     return window->clipboard_text ? alice_copy_string(window->clipboard_text) : NULL;
+}
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+    (void)window;
+    (void)kind;
+    (void)multiple;
+    (void)options;
+    
+    *paths = NULL;
+    return 0;
 }
 
 #elif defined(ALICE_BACKEND_WIN32)
@@ -1954,6 +2880,13 @@ static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixe
     point.x = pixel_x;
     point.y = pixel_y;
     return ClientToScreen(window->hwnd, &point) && SetCursorPos(point.x, point.y);
+}
+
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+    return alice_win_file_dialog(window->hwnd, kind, multiple, options, paths);
 }
 
 #elif defined(ALICE_BACKEND_X11)
@@ -3538,6 +4471,18 @@ static bool alice_backend_resize(alice_window *window) {
     return true;
 }
 
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+    *paths = NULL;
+    if (!window->display || !window->window)
+        return 0;
+
+    return alice_posix_file_dialog(window, kind, multiple, options,
+        (unsigned long)window->window, ConnectionNumber(window->display), paths);
+}
+
 #elif defined(ALICE_BACKEND_SDL2)
 
 static const struct { SDL_Keycode key_symbol; int key; } alice_sdl_key_table[] = {
@@ -3859,6 +4804,18 @@ static char *alice_backend_clipboard_get(alice_window *window) {
     copy = alice_copy_string(sdl_text);
     SDL_free(sdl_text);
     return copy;
+}
+
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+#if defined(_WIN32)
+    (void)window;
+    return alice_win_file_dialog(NULL, kind, multiple, options, paths);
+#else
+    return alice_posix_file_dialog(window, kind, multiple, options, 0, -1, paths);
+#endif
 }
 
 #elif defined(ALICE_BACKEND_EMSCRIPTEN)
@@ -4808,6 +5765,139 @@ static void alice_backend_pump(alice_window *window) {
     }
 }
 
+#if defined(ALICE_WEB_ASYNC)
+
+EM_ASYNC_JS(int, alice_web_pick_files, (const char *accept, int multiple), {
+    var state = Module["aliceWeb"];
+    if (!state || typeof document === "undefined") {
+        return 0;
+    }
+    state.picked = [];
+
+    var input = document.createElement("input");
+    input.type = "file";
+    input.accept = UTF8ToString(accept);
+    input.multiple = !!multiple;
+    input.style.cssText = "position:fixed;left:-1000px;top:0;opacity:0;";
+    document.body.appendChild(input);
+
+    var files = await new Promise(function(resolve) {
+        var done = false;
+        var blurred = false;
+        var on_blur = function() {
+            blurred = true;
+        };
+        var finish = function() {
+            if (done) {
+                return;
+            }
+            done = true;
+            window.removeEventListener("blur", on_blur);
+            window.removeEventListener("focus", on_focus);
+            resolve(input.files ? Array.prototype.slice.call(input.files) : []);
+        };
+
+        var on_focus = function() {
+            if (blurred) {
+                setTimeout(finish, 1000);
+            }
+        };
+        window.addEventListener("blur", on_blur);
+        window.addEventListener("focus", on_focus);
+        input.addEventListener("change", finish);
+        input.addEventListener("cancel", finish);
+        input.click();
+    });
+
+    try {
+        FS.mkdir("/picked");
+    } catch (e) {
+    }
+    var paths = [];
+    for (var index = 0; index < files.length; index++) {
+        try {
+            var data = await files[index].arrayBuffer();
+            var path = "/picked/" + files[index].name.split("/").join("_").split(String.fromCharCode(92)).join("_");
+            FS.writeFile(path, new Uint8Array(data));
+            paths.push(path);
+        } catch (e) {
+        }
+    }
+    if (input.parentNode) {
+        input.parentNode.removeChild(input);
+    }
+    state.picked = paths;
+    if (state.text_input_active && state.text_area) {
+        state.text_area.focus({ preventScroll: true });
+    }
+    return paths.length;
+});
+
+#endif
+
+EM_JS(int, alice_web_picked_path, (int index, char *buf, int cap), {
+    var state = Module["aliceWeb"];
+    if (!state || !state.picked || index < 0 || index >= state.picked.length) {
+        return 0;
+    }
+    var path = state.picked[index];
+    if (buf && cap > 0) {
+        stringToUTF8(path, buf, cap);
+    }
+    return lengthBytesUTF8(path);
+});
+
+static int alice_backend_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, char ***paths
+) {
+    alice_path_list list;
+
+    memset(&list, 0, sizeof(list));
+    *paths = NULL;
+#if defined(ALICE_WEB_ASYNC)
+    if (window->web_open && kind == ALICE_DIALOG_OPEN) {
+        char accept[1024];
+        int index, count;
+
+        accept[0] = 0;
+        for (index = 0; options->filters && index < options->filter_count; ++index) {
+            const char *cursor = options->filters[index].extensions ? options->filters[index].extensions : "";
+            char token[64];
+
+            while (alice_next_extension(&cursor, token, sizeof(token))) {
+                size_t used = strlen(accept), length = strlen(token);
+
+                if (token[0] == '*' && !token[1]) {
+                    accept[0] = 0;
+                    index = options->filter_count;
+                    break;
+                }
+                if (used + length + 3u < sizeof(accept))
+                    snprintf(accept + used, sizeof(accept) - used, "%s.%s", used ? "," : "", token);
+            }
+        }
+
+        count = alice_web_pick_files(accept, multiple ? 1 : 0);
+        for (index = 0; index < count; ++index) {
+            int length = alice_web_picked_path(index, NULL, 0);
+            char *path;
+
+            if (length <= 0)
+                continue;
+            path = (char *)ALICE_MALLOC((size_t)length + 1u);
+            if (!path)
+                continue;
+            alice_web_picked_path(index, path, length + 1);
+            alice_path_list_push(&list, path);
+        }
+    }
+#else
+    (void)window; (void)kind; (void)multiple; (void)options;
+#endif
+    return alice_path_list_finish(&list, paths);
+}
+
 #endif /* backends */
 
 ////////////////////////////////////////////////////////////
@@ -4884,6 +5974,7 @@ void alice_destroy(alice_window *window) {
     alice_backend_destroy(window);
     ALICE_FREE(window->clipboard_read);
     ALICE_FREE(window->clipboard_text);
+    alice_dialog_free_list(window->dialog_paths);
     ALICE_FREE(window->surface.pixels);
     ALICE_FREE(window);
 }
@@ -5055,6 +6146,63 @@ const char *alice_get_clipboard(alice_window *window) {
     }
 
     return window->clipboard_read;
+}
+
+static const char *const *alice_run_file_dialog(
+    alice_window *window, alice_dialog_kind kind, bool multiple,
+    const alice_file_dialog *options, int *count
+) {
+    alice_file_dialog none;
+    char **paths = NULL;
+    int found;
+
+    if (count)
+        *count = 0;
+    if (!window)
+        return NULL;
+    if (!options) {
+        memset(&none, 0, sizeof(none));
+        options = &none;
+    }
+
+    alice_dialog_free_list(window->dialog_paths);
+    window->dialog_paths = NULL;
+    window->dialog_count = 0;
+
+    found = alice_backend_file_dialog(window, kind, multiple, options, &paths);
+
+    memset(window->keys, 0, sizeof(window->keys));
+    memset(window->mouse_buttons, 0, sizeof(window->mouse_buttons));
+
+    if (found <= 0 || !paths) {
+        alice_dialog_free_list(paths);
+        return NULL;
+    }
+
+    window->dialog_paths = paths;
+    window->dialog_count = found;
+    if (count) *count = found;
+
+    return (const char *const *)window->dialog_paths;
+}
+
+const char *alice_open_file_dialog(alice_window *window, const alice_file_dialog *options) {
+    const char *const *paths = alice_run_file_dialog(window, ALICE_DIALOG_OPEN, false, options, NULL);
+    return paths ? paths[0] : NULL;
+}
+
+const char *const *alice_open_files_dialog(alice_window *window, const alice_file_dialog *options, int *count) {
+    return alice_run_file_dialog(window, ALICE_DIALOG_OPEN, true, options, count);
+}
+
+const char *alice_save_file_dialog(alice_window *window, const alice_file_dialog *options) {
+    const char *const *paths = alice_run_file_dialog(window, ALICE_DIALOG_SAVE, false, options, NULL);
+    return paths ? paths[0] : NULL;
+}
+
+const char *alice_folder_dialog(alice_window *window, const alice_file_dialog *options) {
+    const char *const *paths = alice_run_file_dialog(window, ALICE_DIALOG_FOLDER, false, options, NULL);
+    return paths ? paths[0] : NULL;
 }
 
 bool alice_mouse_down(const alice_window *window, int button) {
@@ -5344,6 +6492,11 @@ static bool alice_clip_line(const alice_surface *surface, int *x0, int *y0, int 
     
     *x0 = (int)(ax + 0.5); *y0 = (int)(ay + 0.5);
     *x1 = (int)(bx + 0.5); *y1 = (int)(by + 0.5);
+    if (*x0 > surface->width  - 1) *x0 = surface->width  - 1;
+    if (*x1 > surface->width  - 1) *x1 = surface->width  - 1;
+    if (*y0 > surface->height - 1) *y0 = surface->height - 1;
+    if (*y1 > surface->height - 1) *y1 = surface->height - 1;
+    
     return true;
 }
 
