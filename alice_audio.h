@@ -11,13 +11,18 @@ Backends (selected automatically):
         link -lasound -lpthread
     macOS (AudioQueue)
         link -framework AudioToolbox -framework CoreFoundation
+    WebAssembly (Emscripten, Web Audio)
+        selected automatically when compiling with emcc
+
+        the browser will keep audio muted until the user clicked or pressed a key on the page.
 
 Other platforms and custom backends:
     before the implementation include:
     #define ALICE_AUDIO_NO_BACKEND
 
     No device will be opened
-    You can feed you own audio callback (such as SDL, JACK, audio file writer, etc..) by calling alice_audio_read()
+    You can feed you own audio callback (such as SDL, JACK, audio file writer, etc..)
+    by calling alice_audio_read()
 
 Optional configuration macros (define before the implementation include):
     ALICE_AUDIO_STATIC
@@ -185,6 +190,8 @@ ALICE_AUDIO_API void alice_synth_mix(alice_synth_voice *voice, float *output, ui
 // platform selector
 #if defined(ALICE_AUDIO_NO_BACKEND)
     #define ALICE_BACKEND_NONE
+#elif defined(__EMSCRIPTEN__)
+    #define ALICE_BACKEND_WEBAUDIO
 #elif defined(_WIN32)
     #define ALICE_BACKEND_WINMM
 #elif defined(__APPLE__)
@@ -231,6 +238,11 @@ ALICE_AUDIO_API void alice_synth_mix(alice_synth_voice *voice, float *output, ui
     #include <AudioToolbox/AudioToolbox.h>
 #endif
 
+#if defined(ALICE_BACKEND_WEBAUDIO)
+    #include <emscripten.h>
+    #include <emscripten/html5.h>
+#endif
+
 // shared state
 
 #define ALICE_DEFAULT_RATE          48000u
@@ -273,6 +285,13 @@ struct alice_audio {
     #define ALICE_COREAUDIO_BUFFERS 3
     AudioQueueRef       queue;
     AudioQueueBufferRef buffers[ALICE_COREAUDIO_BUFFERS];
+#elif defined(ALICE_BACKEND_WEBAUDIO)
+    int        handle;
+    long       timer;
+    int        timer_set;
+    uint32_t   chunk;
+    double     lead;
+    int16_t   *scratch;
 #endif
 };
 
@@ -768,6 +787,183 @@ static void alice_backend_set_playing(alice_audio *a, int playing) {
         AudioQueueStart(a->queue, NULL);
     else
         AudioQueuePause(a->queue);
+}
+
+#elif defined(ALICE_BACKEND_WEBAUDIO)
+
+EM_JS(int, alice_web_audio_open, (int rate, int channels, int *actual_rate), {
+    var AC = (typeof window !== "undefined") ? (window.AudioContext || window.webkitAudioContext) : null;
+    if (!AC) { return 0; }
+    var A = Module["aliceAudio"];
+    if (!A) {
+        A = Module["aliceAudio"] = {
+            next: 1,
+            devs: {},
+            unlock: null
+        };
+    }
+    var ctx = null;
+    try {
+        ctx = new AC({
+            sampleRate: rate,
+            latencyHint: "interactive"
+        });
+    } catch (e) {
+        try {
+            ctx = new AC();
+        } catch (e2) {
+            return 0;
+        }
+    }
+
+    var id = A.next++;
+    A.devs[id] = { ctx: ctx, ch: channels, next: 0, paused: false };
+    HEAP32[actual_rate >>> 2] = Math.round(ctx.sampleRate);
+
+    if (!A.unlock) {
+        A.events = ["pointerdown", "pointerup", "mousedown", "keydown", "touchend"];
+        A.unlock = function() {
+            for (var k in A.devs) {
+                var d = A.devs[k];
+                if (!d.paused && d.ctx.state === "suspended") {
+                    d.ctx.resume().catch(function() { });
+                }
+            }
+        };
+        for (var i = 0; i < A.events.length; i++) {
+            document.addEventListener(A.events[i], A.unlock, true);
+        }
+    }
+    return id;
+});
+
+EM_JS(void, alice_web_audio_close, (int id), {
+    var A = Module["aliceAudio"];
+    if (!A || !A.devs[id]) { return; }
+    try {
+        A.devs[id].ctx.close().catch(function() { });
+    } catch (e) { }
+    
+    delete A.devs[id];
+    if (Object.keys(A.devs).length === 0) {
+        for (var i = 0; i < A.events.length; i++) {
+            document.removeEventListener(A.events[i], A.unlock, true)
+        }
+        Module["aliceAudio"] = null;
+    }
+});
+
+EM_JS(void, alice_web_audio_set_playing, (int id, int playing), {
+    var A = Module["aliceAudio"];
+    if (!A || !A.devs[id]) { return; }
+    var d = A.devs[id];
+    d.paused = !playing;
+    try {
+        if (playing) {
+            d.ctx.resume().catch(function() { });
+        } else {
+            d.ctx.suspend().catch(function() { });
+        }
+    } catch (e) { }
+});
+
+EM_JS(double, alice_web_audio_lead, (int id), {
+    var A = Module["aliceAudio"];
+    if (!A || !A.devs[id]) { return 1e9; }
+    var d = A.devs[id];
+    var l = d.next - d.ctx.currentTime;
+    return l > 0 ? l : 0;
+});
+
+EM_JS(void, alice_web_audio_submit, (int id, const short *samples, int frames), {
+    var A = Module["aliceAudio"];
+    if (!A || !A.devs[id] || frames <= 0) { return; }
+    var d = A.devs[id];
+    var ctx = d.ctx;
+    var ch = d.ch;
+    var buf = ctx.createBuffer(ch, frames, ctx.sampleRate);
+    var base = samples >>> 1;
+    for (var c = 0; c < ch; c++) {
+        var out = buf.getChannelData(c);
+        for (var i = 0; i < frames; i++) { out[i] = HEAP16[base + i * ch + c] / 32768; }
+    }
+    var src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    var now = ctx.currentTime;
+    if (d.next < now) { d.next = now + 0.005; }
+    src.start(d.next);
+    d.next += frames / ctx.sampleRate;
+});
+
+static void alice_web_audio_tick(void *user) {
+    alice_audio *a = (alice_audio *)user;
+    int playing, stop;
+    double lead;
+
+    alice_audio_get_flags(a, &playing, &stop);
+    if (!playing || stop)
+        return;
+
+    lead = alice_web_audio_lead(a->handle);
+    while (lead < a->lead) {
+        uint32_t frames = alice_audio_read(a, a->scratch, a->chunk);
+        if (frames == 0)
+            break;
+        alice_web_audio_submit(a->handle, a->scratch, (int)frames);
+        lead += (double)frames / (double)a->rate;
+    }
+}
+
+static void alice_backend_close(alice_audio *a) {
+    if (a->timer_set) {
+        emscripten_clear_interval(a->timer);
+        a->timer_set = 0;
+    }
+    if (a->handle) {
+        alice_web_audio_close(a->handle);
+        a->handle = 0;
+    }
+    ALICE_AUDIO_FREE(a->scratch);
+    a->scratch = NULL;
+}
+
+static alice_audio_result alice_backend_open(alice_audio *a, const alice_audio_config *cfg) {
+    int actual = 0;
+    double interval_ms;
+
+    a->handle = alice_web_audio_open((int)a->rate, (int)a->channels, &actual);
+    if (!a->handle || actual <= 0) {
+        alice_audio_set_error(a, ALICE_AUDIO_ERROR_UNSUPPORTED);
+        return ALICE_AUDIO_ERROR_DEVICE;
+    }
+    a->rate = (uint32_t)actual;
+
+    a->chunk = a->period;
+    if (a->chunk < a->rate / 100u)
+        a->chunk = a->rate / 100u;
+    a->lead = cfg->low_latency ? 0.03 : 0.06;
+    if (a->lead < 3.0 * (double)a->chunk / (double)a->rate)
+        a->lead = 3.0 * (double)a->chunk / (double)a->rate;
+
+    a->scratch = (int16_t *)ALICE_AUDIO_CALLOC((size_t)a->chunk * a->channels, sizeof(int16_t));
+    if (!a->scratch)
+        return ALICE_AUDIO_ERROR_MEMORY;
+
+    if (!cfg->start_playing)
+        alice_web_audio_set_playing(a->handle, 0);
+
+    interval_ms = 500.0 * (double)a->chunk / (double)a->rate;
+    if (interval_ms < 4.0)
+        interval_ms = 4.0;
+    a->timer = emscripten_set_interval(alice_web_audio_tick, interval_ms, a);
+    a->timer_set = 1;
+    return ALICE_AUDIO_OK;
+}
+
+static void alice_backend_set_playing(alice_audio *a, int playing) {
+    if (a->handle)
+        alice_web_audio_set_playing(a->handle, playing);
 }
 
 #else // No backend

@@ -9,6 +9,15 @@ Backends (automatically selected for you):
         link -luser32 -lgdi32 -lshell32 -limm32
     Linux (BSD X11)
         link -lX11
+    WebAssembly (Emscripten)
+        selected automatically when compiling with emcc
+
+        would be built with:
+        emcc example.c -I. -o index.html -sASYNCIFY -O2
+
+        add -sALLOW_MEMORY_GROWTH (recommended)
+        add -sASSERTIONS to debug
+
     anything else (SDL2)
         #define ALICE_USE_SDL2
 
@@ -35,7 +44,11 @@ Optional macros (before the implementation include):
     ALICE_WAIT_SPIN_NS
         alice_wait_until() sleeps for most of the wait and busy waits
         for the last stretch to wake up on time.
-        length in nanoseconds (default 2000000 or 2ms)
+        length in nanoseconds (default 2000000 or 2ms, 0 on Emscripten)
+    ALICE_EMSCRIPTEN_CANVAS (Emscripten)
+        CSS selector of the canvas drawn to (default is "#canvas")
+    ALICE_EMSCRIPTEN_NO_ASYNC (Emscripten)
+        disable ASYNCIFY/JSPI
 */
 
 #if defined(ALICE_IMPLEMENTATION) && defined(__STRICT_ANSI__) \
@@ -341,7 +354,11 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
 #endif
 
 #ifndef ALICE_WAIT_SPIN_NS
-    #define ALICE_WAIT_SPIN_NS 2000000u
+    #if defined(__EMSCRIPTEN__) && !defined(ALICE_NO_BACKEND) && !defined(ALICE_USE_SDL2)
+        #define ALICE_WAIT_SPIN_NS 0u
+    #else
+        #define ALICE_WAIT_SPIN_NS 2000000u
+    #endif
 #endif
 
 #if defined(__GNUC__)
@@ -361,6 +378,8 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
     #define ALICE_BACKEND_NONE
 #elif defined(ALICE_USE_SDL2)
     #define ALICE_BACKEND_SDL2
+#elif defined(__EMSCRIPTEN__)
+    #define ALICE_BACKEND_EMSCRIPTEN
 #elif defined(_WIN32)
     #define ALICE_BACKEND_WIN32
 #elif defined(__APPLE__)
@@ -369,6 +388,14 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
     #define ALICE_BACKEND_X11
 #else
     #error "alice.h: unsupported platform. #define ALICE_USE_SDL2 or ALICE_NO_BACKEND."
+#endif
+
+#if defined(ALICE_BACKEND_EMSCRIPTEN) && !defined(ALICE_EMSCRIPTEN_NO_ASYNC)
+    #define ALICE_WEB_ASYNC
+#endif
+
+#if defined(ALICE_BACKEND_EMSCRIPTEN) && !defined(ALICE_EMSCRIPTEN_CANVAS)
+    #define ALICE_EMSCRIPTEN_CANVAS "#canvas"
 #endif
 
 // clock and sleep functions need this on windows with any backend
@@ -404,6 +431,8 @@ ALICE_API double alice_frame_wait(alice_frame_timer *timer, double fps);
         #include <sys/ipc.h>
         #include <sys/shm.h>
     #endif
+#elif defined(ALICE_BACKEND_EMSCRIPTEN)
+    #include <emscripten.h>
 #elif defined(ALICE_BACKEND_SDL2)
     #if defined(__has_include)
         #if __has_include(<SDL2/SDL.h>)
@@ -515,6 +544,8 @@ struct alice_window {
     bool            use_shm;
     bool            shm_pending;
 #endif
+#elif defined(ALICE_BACKEND_EMSCRIPTEN)
+    bool            web_open;
 #elif defined(ALICE_BACKEND_SDL2)
     SDL_Window     *window;
     SDL_Renderer   *renderer;
@@ -3830,6 +3861,953 @@ static char *alice_backend_clipboard_get(alice_window *window) {
     return copy;
 }
 
+#elif defined(ALICE_BACKEND_EMSCRIPTEN)
+
+enum {
+    ALICE_WEB_KEY_DOWN = 1,
+    ALICE_WEB_KEY_UP,
+    ALICE_WEB_MOVE,
+    ALICE_WEB_BUTTON_DOWN,
+    ALICE_WEB_BUTTON_UP,
+    ALICE_WEB_WHEEL,
+    ALICE_WEB_TEXT,
+    ALICE_WEB_IME,
+    ALICE_WEB_DROP,
+    ALICE_WEB_RELEASE
+};
+
+#define ALICE_WEB_TABLE_SIZE 33
+
+EM_JS_DEPS(alice_web_deps, "$UTF8ToString,$stringToUTF8,$lengthBytesUTF8,$FS");
+
+EM_JS(int, alice_web_init, (const char *selector, int width, int height, int resizable, const int *table), {
+    if (Module["aliceWeb"]) {
+        return 0;
+    }
+    if (typeof window === "undefined" || typeof document === "undefined") {
+        return 0;
+    }
+
+    var key_table = [];
+    for (var index = 0; index < 33; index++) {
+        key_table.push(HEAP32[(table >>> 2) + index]);
+    }
+
+    var canvas = null;
+    var canvas_created = false;
+    try {
+        canvas = document.querySelector(UTF8ToString(selector));
+    } catch (e) {
+        canvas = null;
+    }
+    if (!canvas && Module["canvas"] && Module["canvas"].getContext) {
+        canvas = Module["canvas"];
+    }
+    if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.id = "canvas";
+        document.body.appendChild(canvas);
+        canvas_created = true;
+    }
+    if (!canvas.getContext) {
+        return 0;
+    }
+
+    var context = null;
+    try {
+        context = canvas.getContext("2d", { alpha: false });
+    } catch (e) {
+        context = null;
+    }
+    if (!context) {
+        if (canvas_created) {
+            document.body.removeChild(canvas);
+        }
+        return 0;
+    }
+
+    var offscreen_canvas = document.createElement("canvas");
+    var offscreen_context = offscreen_canvas.getContext("2d");
+    if (!offscreen_context) {
+        if (canvas_created) {
+            document.body.removeChild(canvas);
+        }
+        return 0;
+    }
+
+    var state = {
+        canvas: canvas,
+        context: context,
+        offscreen_canvas: offscreen_canvas,
+        offscreen_context: offscreen_context,
+        image_data: null,
+        pixel_view: null,
+        offscreen_width: 0,
+        offscreen_height: 0,
+        event_queue: [],
+        initial_width: width,
+        initial_height: height,
+        resizable: !!resizable,
+        canvas_created: canvas_created,
+        mouse_buttons: 0,
+        wheel_remainder: 0,
+        clipboard_text: "",
+        text_input_active: false,
+        composing: false,
+        key_event_received: false,
+        fullscreen_pending: false,
+        fullscreen_requested: false,
+        event_listeners: [],
+        text_area: null,
+        saved_styles: {
+            touch: canvas.style.touchAction,
+            image: canvas.style.imageRendering,
+            outline: canvas.style.outline,
+            cursor: canvas.style.cursor,
+            width: canvas.style.width,
+            height: canvas.style.height,
+            display: canvas.style.display,
+            margin: document.body.style.margin,
+            overflow: document.body.style.overflow
+        }
+    };
+    Module["aliceWeb"] = state;
+
+    canvas.width = width;
+    canvas.height = height;
+    canvas.style.width = width + "px";
+    canvas.style.height = height + "px";
+    canvas.style.touchAction = "none";
+    canvas.style.imageRendering = "pixelated";
+    canvas.style.outline = "none";
+    if (state.resizable) {
+        document.body.style.margin = "0";
+        document.body.style.overflow = "hidden";
+        canvas.style.display = "block";
+    }
+
+    var on = function(target, name, fn, opts) {
+        target.addEventListener(name, fn, opts);
+        state.event_listeners.push([target, name, fn, opts]);
+    };
+    var push = function(ev) {
+        var event_queue = state.event_queue;
+        if (ev[0] === 3 && event_queue.length && event_queue[event_queue.length - 1][0] === 3) {
+            event_queue[event_queue.length - 1] = ev;
+            return;
+        }
+        event_queue.push(ev);
+    };
+
+    var special_key_names = [
+        "Escape", "Enter", "Tab", "Backspace", "Insert", "Delete",
+        "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp",
+        "PageUp", "PageDown", "Home", "End",
+        "CapsLock", "ScrollLock", "NumLock", "PrintScreen", "Pause"
+    ];
+    var punctuation_key_codes = {
+        Space: 32,
+        Minus: 45,
+        Equal: 61,
+        BracketLeft: 91,
+        BracketRight: 93,
+        Backslash: 92,
+        Semicolon: 59,
+        Quote: 39,
+        Backquote: 96,
+        Comma: 44,
+        Period: 46,
+        Slash: 47
+    };
+
+    var get_key_code = function(e) {
+        var k = e.key || "";
+        var right = e.location === 2 ? 1 : 0;
+        var i = special_key_names.indexOf(k);
+        if (i >= 0) {
+            return key_table[i];
+        }
+        if (k === "Shift") {
+            return key_table[20 + right];
+        }
+        if (k === "Control") {
+            return key_table[22 + right];
+        }
+        if (k === "Alt") {
+            return key_table[24 + right];
+        }
+        if (k === "AltGraph") {
+            return key_table[25];
+        }
+        if (k === "Meta" || k === "OS") {
+            return key_table[26 + right];
+        }
+        if (k.length >= 2 && k.length <= 3 && k.charAt(0) === "F") {
+            var f = parseInt(k.substring(1), 10);
+            if (f >= 1 && f <= 12) {
+                return key_table[19] + f - 1;
+            }
+        }
+        if (k.length === 1) {
+            var c = k.charCodeAt(0);
+            if (c >= 97 && c <= 122) {
+                return c - 32;
+            }
+            if (c >= 65 && c <= 90) {
+                return c;
+            }
+            if (!e.shiftKey && c >= 32 && c <= 126) {
+                return c;
+            }
+        }
+        var code = e.code || "";
+        if (code.length === 4 && code.indexOf("Key") === 0) {
+            return code.charCodeAt(3);
+        }
+        if (code.length === 6 && (code.indexOf("Digit") === 0 || code.indexOf("Numpad") === 0)) {
+            return code.charCodeAt(5);
+        }
+        if (code.length === 7 && code.indexOf("Numpad") === 0) {
+            return code.charCodeAt(6);
+        }
+        if (punctuation_key_codes[code]) {
+            return punctuation_key_codes[code];
+        }
+        return 0;
+    };
+    var is_altgr = function(e) {
+        return !!(e.getModifierState && e.getModifierState("AltGraph"));
+    };
+    var is_printable_key = function(e) {
+        var k = e.key || "";
+        if (Array.from(k).length !== 1) {
+            return false;
+        }
+        return (!e.ctrlKey && !e.metaKey) || is_altgr(e);
+    };
+    var is_our_target = function(e) {
+        var t = e.target;
+        if (t === state.text_area) {
+            return true;
+        }
+        if (t && (
+            t.tagName === "INPUT"
+        ||  t.tagName === "TEXTAREA"
+        ||  t.tagName === "SELECT"
+        ||  t.isContentEditable
+        )) {
+            return false;
+        }
+        return true;
+    };
+    var should_prevent_default = function(e, key) {
+        if (!key || e.ctrlKey || e.metaKey) {
+            return false;
+        }
+        if (e.key === "F5" || e.key === "F11" || e.key === "F12") {
+            return false;
+        }
+        if (state.text_input_active && is_printable_key(e)) {
+            return false;
+        }
+        return true;
+    };
+
+    on(window, "keydown", function(e) {
+        if (!is_our_target(e)) {
+            return;
+        }
+        if (e.isComposing || e.keyCode === 229) {
+            return;
+        }
+        var key = get_key_code(e);
+        state.key_event_received = true;
+        if (should_prevent_default(e, key)) {
+            e.preventDefault();
+        }
+        push([1, key, e.repeat ? 1 : 0, 0]);
+    });
+    on(window, "keyup", function(e) {
+        if (!is_our_target(e)) {
+            return;
+        }
+        state.key_event_received = false;
+        if (e.isComposing || e.keyCode === 229) {
+            return;
+        }
+        var key = get_key_code(e);
+        if (should_prevent_default(e, key)) {
+            e.preventDefault();
+        }
+        push([2, key, 0, 0]);
+
+        if (e.key === "Meta") {
+            push([10, 0, 0, 0]);
+        }
+    });
+    on(window, "blur", function() {
+        push([10, 0, 0, 0]); 
+    });
+    on(document, "visibilitychange", function() {
+        if (document.hidden) {
+            push([10, 0, 0, 0]);
+        }
+    });
+
+    var get_pointer_position = function(e) {
+        var r = canvas.getBoundingClientRect();
+        var sx = r.width > 0 ? canvas.width / r.width : 1;
+        var sy = r.height > 0 ? canvas.height / r.height : 1;
+        return [Math.floor((e.clientX - r.left) * sx) | 0, Math.floor((e.clientY - r.top) * sy) | 0];
+    };
+
+    var update_mouse_buttons = function(e, p) {
+        var now = e.buttons | 0;
+        var was = state.mouse_buttons;
+        if (now === was) {
+            return;
+        }
+        for (var bit = 0; bit < 5; bit++) {
+            var m = 1 << bit;
+            if ((now & m) !== (was & m)) {
+                push([(now & m) ? 4 : 5, key_table[28 + bit], p[0], p[1]]);
+            }
+        }
+        state.mouse_buttons = now;
+    };
+    on(canvas, "pointerdown", function(e) {
+        if (!e.isPrimary) {
+            return;
+        }
+        try {
+            canvas.setPointerCapture(e.pointerId);
+        } catch (e) {
+        }
+        var p = get_pointer_position(e);
+        push([3, p[0], p[1], 0]);
+        update_mouse_buttons(e, p);
+    });
+    on(canvas, "pointermove", function(e) {
+        if (!e.isPrimary) {
+            return;
+        }
+        var p = get_pointer_position(e);
+        update_mouse_buttons(e, p);
+        push([3, p[0], p[1], 0]);
+    });
+    var handle_pointer_end = function(e) {
+        if (!e.isPrimary) {
+            return;
+        }
+        update_mouse_buttons(e, get_pointer_position(e));
+    };
+    on(canvas, "pointerup", handle_pointer_end);
+    on(canvas, "pointercancel", handle_pointer_end);
+    on(canvas, "mousedown", function(e) {
+        e.preventDefault();
+        window.focus();
+        if (state.text_input_active && state.text_area) {
+            state.text_area.focus({ preventScroll: true });
+        }
+    });
+    on(canvas, "contextmenu", function(e) {
+        e.preventDefault(); 
+    });
+    on(canvas, "wheel_remainder", function(e) {
+        e.preventDefault();
+        var d = e.deltaMode === 1 ? e.deltaY / 3 : (e.deltaMode === 2 ? e.deltaY * 10 : e.deltaY / 100);
+        state.wheel_remainder -= d;
+        var n = state.wheel_remainder < 0 ? Math.ceil(state.wheel_remainder) : Math.floor(state.wheel_remainder);
+        if (n !== 0) {
+            state.wheel_remainder -= n;
+            var p = get_pointer_position(e);
+            push([6, n, p[0], p[1]]);
+        }
+    }, { passive: false });
+
+    on(canvas, "dragover", function(e) {
+        e.preventDefault();
+        if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = "copy";
+        }
+    });
+    on(canvas, "drop", function(e) {
+        e.preventDefault();
+        var files = e.dataTransfer ? e.dataTransfer.files : null;
+        if (!files || typeof FS === "undefined") {
+            return;
+        }
+        var p = get_pointer_position(e);
+        try {
+            FS.mkdir("/dropped");
+        } catch (e) {
+        }
+        Array.prototype.forEach.call(files, function(f) {
+            f.arrayBuffer().then(function(buf) {
+                var path = "/dropped/" + f.name.split("/").join("_").split(String.fromCharCode(92)).join("_");
+                FS.writeFile(path, new Uint8Array(buf));
+                push([9, p[0], p[1], 0, path]);
+            });
+        });
+    });
+
+    var text_area = document.createElement("textarea");
+    text_area.setAttribute("autocomplete", "offscreen_canvas");
+    text_area.setAttribute("autocorrect", "offscreen_canvas");
+    text_area.setAttribute("autocapitalize", "offscreen_canvas");
+    text_area.setAttribute("spellcheck", "false");
+    text_area.setAttribute("aria-hidden", "true");
+    text_area.tabIndex = -1;
+    text_area.style.cssText
+    =   "position:fixed;left:0;top:0;width:1px;height:1px;margin:0;padding:0;border:0;"
+    +   "outline:none;resize:none;overflow:hidden;opacity:0;pointer-events:none;font-size:16px;display:none;";
+    document.body.appendChild(text_area);
+    state.text_area = text_area;
+
+    on(text_area, "compositionstart", function() {
+        state.composing = true; 
+    });
+
+    on(text_area, "compositionupdate", function(e) {
+        var t = e.data || "";
+        push([8, lengthBytesUTF8(t), 0, 0, t]);
+    });
+
+    on(text_area, "compositionend", function(e) {
+        state.composing = false;
+        push([8, 0, 0, 0, ""]);
+        if (e.data) {
+            push([7, 0, 0, 0, e.data]);
+        }
+        text_area.value = "";
+    });
+
+    on(text_area, "beforeinput", function(e) {
+        if (state.composing || e.isComposing) {
+            return;
+        }
+        var had = state.key_event_received;
+        state.key_event_received = false;
+        if (had) {
+            return;
+        }
+
+        var k = 0;
+        if (e.inputType === "deleteContentBackward") {
+            k = key_table[3];
+        }
+        else if (e.inputType === "insertLineBreak") {
+            k = key_table[1];
+        }
+        if (k) {
+            push([1, k, 0, 0]); push([2, k, 0, 0]);
+        }
+    });
+    on(text_area, "input", function(e) {
+        var composing = state.composing || e.isComposing;
+        var t = e.inputType || "";
+        if (!composing && t === "insertText" && e.data) {
+            push([7, 0, 0, 0, e.data]);
+        }
+        if (!composing) {
+            text_area.value = "";
+        }
+    });
+
+
+    on(document, "paste", function(e) {
+        if (!is_our_target(e)) {
+            return;
+        }
+        var d = e.clipboardData;
+        if (d) {
+            var t = d.getData("text/plain");
+            if (typeof t === "string") {
+                state.clipboard_text = t;
+            }
+        }
+    });
+
+    return 1;
+});
+
+EM_JS(void, alice_web_shutdown, (void), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return;
+    }
+    var d = document;
+    if ((d.fullscreenElement || d.webkitFullscreenElement || null) === state.canvas) {
+        try {
+            (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+        } catch (e) {
+        }
+    }
+    for (var i = 0; i < state.event_listeners.length; i++) {
+        var l = state.event_listeners[i];
+        l[0].removeEventListener(l[1], l[2], l[3]);
+    }
+    if (state.text_area && state.text_area.parentNode) {
+        state.text_area.parentNode.removeChild(state.text_area);
+    }
+    var c = state.canvas;
+    if (state.canvas_created) {
+        if (c.parentNode) {
+            c.parentNode.removeChild(c);
+        }
+    } else {
+        c.style.touchAction = state.saved_styles.touch;
+        c.style.imageRendering = state.saved_styles.image;
+        c.style.outline = state.saved_styles.outline;
+        c.style.cursor = state.saved_styles.cursor;
+        c.style.width = state.saved_styles.width;
+        c.style.height = state.saved_styles.height;
+        c.style.display = state.saved_styles.display;
+    }
+    d.body.style.margin = state.saved_styles.margin;
+    d.body.style.overflow = state.saved_styles.overflow;
+    Module["aliceWeb"] = null;
+});
+
+EM_JS(int, alice_web_pop, (int *out, char *text, int cap), {
+    var state = Module["aliceWeb"];
+    if (!state || !state.event_queue.length) {
+        return 0;
+    }
+    var ev = state.event_queue.shift();
+    var o = out >>> 2;
+    HEAP32[o] = ev[0];
+    HEAP32[o + 1] = ev[1] | 0;
+    HEAP32[o + 2] = ev[2] | 0;
+    HEAP32[o + 3] = ev[3] | 0;
+    if (cap > 0) {
+        if (typeof ev[4] === "string") {
+            stringToUTF8(ev[4], text, cap);
+        } else {
+            HEAP8[text] = 0;
+        }
+    }
+    return ev[0];
+});
+
+EM_JS(int, alice_web_layout, (int *size), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return 0;
+    }
+    var d = document;
+    var real = (d.fullscreenElement || d.webkitFullscreenElement || null) === state.canvas;
+    var fs = state.fullscreen_pending ? state.fullscreen_requested : real;
+    var w = state.initial_width;
+    var h = state.initial_height;
+    if (state.resizable || real) {
+        w = window.innerWidth | 0; h = window.innerHeight | 0;
+    }
+    if (w < 1) {
+        w = 1;
+    }
+    if (h < 1) {
+        h = 1;
+    }
+    var c = state.canvas;
+    if (c.width !== w || c.height !== h) {
+        c.width = w; c.height = h;
+    }
+    var sw = w + "px";
+    var sh = h + "px";
+    if (c.style.width !== sw) {
+        c.style.width = sw;
+    }
+    if (c.style.height !== sh) {
+        c.style.height = sh;
+    }
+    HEAP32[size >>> 2] = w;
+    HEAP32[(size >>> 2) + 1] = h;
+    return fs ? 1 : 0;
+});
+
+EM_JS(void, alice_web_blit, (const unsigned int *pixels, int w, int h, int pitch, int vx, int vy, int vw, int vh), {
+    var state = Module["aliceWeb"];
+    if (!state || vw <= 0 || vh <= 0) {
+        return;
+    }
+    if (state.offscreen_width !== w || state.offscreen_height !== h) {
+        state.offscreen_canvas.width = w;
+        state.offscreen_canvas.height = h;
+        state.image_data = state.offscreen_context.createImageData(w, h);
+        state.pixel_view = new Uint32Array(state.image_data.data.buffer);
+        state.offscreen_width = w;
+        state.offscreen_height = h;
+    }
+    var src = HEAPU32;
+    var dst = state.pixel_view;
+    var base = pixels >>> 2;
+    var o = 0;
+    for (var y = 0; y < h; y++) {
+        var i = base + y * pitch;
+        for (var x = 0; x < w; x++) {
+            var p = src[i + x];
+            dst[o++] = 0xFF000000 | ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >>> 16) & 0xFF);
+        }
+    }
+    state.offscreen_context.putImageData(state.image_data, 0, 0);
+    var c = state.context;
+    var cw = state.canvas.width;
+    var ch = state.canvas.height;
+    if (vx > 0 || vy > 0 || vx + vw < cw || vy + vh < ch) {
+        c.fillStyle = "#000";
+        c.fillRect(0, 0, cw, ch);
+    }
+    c.imageSmoothingEnabled = false;
+    c.drawImage(state.offscreen_canvas, 0, 0, w, h, vx, vy, vw, vh);
+});
+
+#if defined(ALICE_WEB_ASYNC)
+
+EM_ASYNC_JS(void, alice_web_frame_yield, (void), {
+    await new Promise(function(resolve) {
+        var done = false;
+        var finish = function() {
+            if (done) {
+                return;
+            }
+            done = true;
+            resolve();
+        };
+        requestAnimationFrame(finish);
+        setTimeout(finish, 100);
+    });
+});
+#endif
+
+EM_JS(void, alice_web_set_title, (const char *title), {
+    document.title = UTF8ToString(title);
+});
+
+EM_JS(int, alice_web_set_fullscreen, (int on), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return 0;
+    }
+    var d = document;
+    var c = state.canvas;
+    var cur = (d.fullscreenElement || d.webkitFullscreenElement || null) === c;
+    if (!!on === cur) {
+        return 1;
+    }
+    var p = null;
+    try {
+        if (on) {
+            var rq = c.requestFullscreen || c.webkitRequestFullscreen;
+            if (!rq) {
+                return 0;
+            }
+            p = rq.call(c);
+        } else {
+            var ex = d.exitFullscreen || d.webkitExitFullscreen;
+            if (!ex) {
+                return 0;
+            }
+            p = ex.call(d);
+        }
+    } catch (e) {
+        return 0;
+    }
+    state.fullscreen_requested = !!on;
+    state.fullscreen_pending = true;
+    var done = function() {
+        state.fullscreen_pending = false;
+    };
+    if (p && p.then) {
+        p.then(done, done);
+    } else {
+        setTimeout(done, 500);
+    }
+    return 1;
+});
+
+EM_JS(void, alice_web_set_cursor, (int shape, int hidden), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return;
+    }
+    var names = ["default", "text", "crosshair", "pointer", "wait", "move"];
+    state.canvas.style.cursor = hidden ? "none" : (names[shape] || "default");
+});
+
+EM_JS(void, alice_web_text_input, (int active), {
+    var state = Module["aliceWeb"];
+    if (!state || !state.text_area) {
+        return;
+    }
+    var text_area = state.text_area;
+    state.composing = false;
+    text_area.value = "";
+    if (active) {
+        state.text_input_active = true;
+        text_area.style.display = "block";
+        text_area.focus({ preventScroll: true });
+    } else {
+        state.text_input_active = false;
+        text_area.blur();
+        text_area.style.display = "none";
+    }
+});
+
+EM_JS(void, alice_web_text_rect, (int x, int y, int w, int h), {
+    var state = Module["aliceWeb"];
+    if (!state || !state.text_area) {
+        return;
+    }
+    var r = state.canvas.getBoundingClientRect();
+    var sx = state.canvas.width > 0 ? r.width / state.canvas.width : 1;
+    var sy = state.canvas.height > 0 ? r.height / state.canvas.height : 1;
+    var st = state.text_area.style;
+    st.left = (r.left + x * sx) + "px";
+    st.top = (r.top + y * sy) + "px";
+    st.width = Math.max(1, w * sx) + "px";
+    st.height = Math.max(1, h * sy) + "px";
+});
+
+EM_JS(int, alice_web_clipboard_set, (const char *text), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return 0;
+    }
+    var clipboard_text = UTF8ToString(text);
+    state.clipboard_text = clipboard_text;
+    var legacy = function() {
+        try {
+            var fallback_text_area = document.createElement("textarea");
+            fallback_text_area.value = clipboard_text;
+            fallback_text_area.style.cssText = "position:fixed;left:0;top:0;opacity:0;";
+            document.body.appendChild(fallback_text_area);
+            fallback_text_area.focus();
+            fallback_text_area.select();
+            document.execCommand("copy");
+            document.body.removeChild(fallback_text_area);
+        } catch (e) {
+        }
+        if (state.text_input_active && state.text_area) {
+            state.text_area.focus({ preventScroll: true });
+        }
+    };
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(clipboard_text).catch(legacy);
+            return 1;
+        }
+    } catch (e) {
+    }
+    legacy();
+    return 1;
+});
+
+EM_JS(int, alice_web_clipboard_get, (char *buf, int cap), {
+    var state = Module["aliceWeb"];
+    if (!state) {
+        return 0;
+    }
+    var clipboard_text = state.clipboard_text || "";
+    if (buf && cap > 0) {
+        stringToUTF8(clipboard_text, buf, cap);
+    }
+    return lengthBytesUTF8(clipboard_text);
+});
+
+static void alice_web_fill_table(int *t) {
+    static const int named[19] = {
+        ALICE_KEY_ESCAPE, ALICE_KEY_ENTER, ALICE_KEY_TAB, ALICE_KEY_BACKSPACE, ALICE_KEY_INSERT,
+        ALICE_KEY_DELETE, ALICE_KEY_RIGHT, ALICE_KEY_LEFT, ALICE_KEY_DOWN, ALICE_KEY_UP,
+        ALICE_KEY_PAGE_UP, ALICE_KEY_PAGE_DOWN, ALICE_KEY_HOME, ALICE_KEY_END, ALICE_KEY_CAPS_LOCK,
+        ALICE_KEY_SCROLL_LOCK, ALICE_KEY_NUM_LOCK, ALICE_KEY_PRINT_SCREEN, ALICE_KEY_PAUSE
+    };
+    int i;
+    for (i = 0; i < 19; ++i)
+        t[i] = named[i];
+    t[19] = ALICE_KEY_F1;
+    t[20] = ALICE_KEY_LEFT_SHIFT;   t[21] = ALICE_KEY_RIGHT_SHIFT;
+    t[22] = ALICE_KEY_LEFT_CTRL;    t[23] = ALICE_KEY_RIGHT_CTRL;
+    t[24] = ALICE_KEY_LEFT_ALT;     t[25] = ALICE_KEY_RIGHT_ALT;
+    t[26] = ALICE_KEY_LEFT_SUPER;   t[27] = ALICE_KEY_RIGHT_SUPER;
+    t[28] = ALICE_MOUSE_LEFT;       t[29] = ALICE_MOUSE_RIGHT;
+    t[30] = ALICE_MOUSE_MIDDLE;     t[31] = ALICE_MOUSE_X1;
+    t[32] = ALICE_MOUSE_X2;
+}
+
+static void alice_web_blit_window(const alice_window *window) {
+    alice_web_blit(
+        window->surface.pixels, window->surface.width, window->surface.height,
+        window->surface.pitch / (int)sizeof(uint32_t),
+        window->view_x, window->view_y, window->view_w, window->view_h
+    );
+}
+
+static void alice_backend_destroy(alice_window *window) {
+    if (!window->web_open)
+        return;
+    alice_web_shutdown();
+    window->web_open = false;
+}
+
+static bool alice_backend_create(alice_window *window, const alice_config *config) {
+    int table[ALICE_WEB_TABLE_SIZE];
+    int size[2];
+
+    alice_web_fill_table(table);
+    if (!alice_web_init(ALICE_EMSCRIPTEN_CANVAS, window->client_width, window->client_height, window->resizable, table))
+        return false;
+    window->web_open = true;
+
+    if (config->title)
+        alice_web_set_title(config->title);
+
+    window->fullscreen = alice_web_layout(size) != 0;
+    alice_emit_resize(window, size[0], size[1]);
+    return true;
+}
+
+static void alice_backend_present(alice_window *window) {
+    if (!window->web_open)
+        return;
+    alice_web_blit_window(window);
+#if defined(ALICE_WEB_ASYNC)
+    alice_web_frame_yield();
+#endif
+}
+
+static bool alice_backend_resize(alice_window *window) {
+    (void)window;
+    return true;
+}
+
+static bool alice_backend_set_title(alice_window *window, const char *title) {
+    if (!window->web_open)
+        return false;
+    alice_web_set_title(title);
+    return true;
+}
+
+static bool alice_backend_set_fullscreen(alice_window *window, bool fullscreen) {
+    if (!window->web_open)
+        return false;
+    return alice_web_set_fullscreen(fullscreen ? 1 : 0) != 0;
+}
+
+static bool alice_backend_apply_cursor(alice_window *window) {
+    if (window->web_open)
+        alice_web_set_cursor(window->cursor_shape, window->cursor_hidden ? 1 : 0);
+    return true;
+}
+
+static bool alice_backend_warp_mouse(alice_window *window, int pixel_x, int pixel_y) {
+    (void)window;
+    (void)pixel_x;
+    (void)pixel_y;
+    return false;
+}
+
+static void alice_backend_text_rect(alice_window *window) {
+    int x, y, w, h;
+    if (!window->web_open)
+        return;
+    alice_input_rect_pixels(window, &x, &y, &w, &h);
+    alice_web_text_rect(x, y, w, h);
+}
+
+static void alice_backend_text_input(alice_window *window, bool active) {
+    if (!window->web_open)
+        return;
+    if (active)
+        alice_backend_text_rect(window);
+    alice_web_text_input(active ? 1 : 0);
+}
+
+static bool alice_backend_clipboard_set(alice_window *window, const char *text) {
+    if (!window->web_open)
+        return false;
+    return alice_web_clipboard_set(text) != 0;
+}
+
+static char *alice_backend_clipboard_get(alice_window *window) {
+    int length;
+    char *copy;
+
+    if (!window->web_open)
+        return NULL;
+    length = alice_web_clipboard_get(NULL, 0);
+    if (length <= 0)
+        return NULL;
+    copy = (char *)ALICE_MALLOC((size_t)length + 1u);
+    if (!copy)
+        return NULL;
+    alice_web_clipboard_get(copy, length + 1);
+    return copy;
+}
+
+static void alice_backend_pump(alice_window *window) {
+    int size[2];
+    int info[4];
+    char text[2048];
+    int type;
+
+    if (!window->web_open)
+        return;
+
+    window->fullscreen = alice_web_layout(size) != 0;
+    if (size[0] > 0 && size[1] > 0
+    &&  (size[0] != window->client_width || size[1] != window->client_height)
+    ) {
+        alice_emit_resize(window, size[0], size[1]);
+        alice_web_blit_window(window);
+    }
+
+    while ((type = alice_web_pop(info, text, (int)sizeof(text))) != 0) {
+        switch (type) {
+        case ALICE_WEB_KEY_DOWN:
+            alice_emit_key(window, info[1], true, info[2] != 0);
+            break;
+
+        case ALICE_WEB_KEY_UP:
+            alice_emit_key(window, info[1], false, false);
+            break;
+
+        case ALICE_WEB_MOVE:
+            alice_emit_mouse_move(window, info[1], info[2]);
+            break;
+
+        case ALICE_WEB_BUTTON_DOWN:
+        case ALICE_WEB_BUTTON_UP:
+            alice_emit_button(window, info[1], type == ALICE_WEB_BUTTON_DOWN, info[2], info[3]);
+            break;
+
+        case ALICE_WEB_WHEEL:
+            if (info[1] != 0)
+                alice_emit_wheel(window, info[1], info[2], info[3]);
+            break;
+
+        case ALICE_WEB_TEXT:
+            alice_emit_text_utf8(window, text, strlen(text));
+            break;
+
+        case ALICE_WEB_IME:
+            alice_emit_ime(window, text, info[1], info[2], info[3]);
+            break;
+
+        case ALICE_WEB_DROP:
+            alice_emit_drop(window, text, info[1], info[2]);
+            break;
+
+        case ALICE_WEB_RELEASE:
+            alice_release_all(window);
+            break;
+
+        default:
+            break;
+        }
+    }
+}
+
 #endif /* backends */
 
 ////////////////////////////////////////////////////////////
@@ -5145,7 +6123,12 @@ uint64_t alice_time(void) {
 }
 
 void alice_sleep(uint32_t milliseconds) {
-#if defined(_WIN32)
+#if defined(ALICE_BACKEND_EMSCRIPTEN) && defined(ALICE_WEB_ASYNC)
+    emscripten_sleep(milliseconds);
+#elif defined(ALICE_BACKEND_EMSCRIPTEN)
+    uint64_t end = alice_time_ns() + (uint64_t)milliseconds * 1000000u;
+    while (alice_time_ns() < end) ;
+#elif defined(_WIN32)
     static ALICE_THREAD_LOCAL HANDLE timer;
     static ALICE_THREAD_LOCAL bool timer_unavailable;
 
@@ -5174,6 +6157,12 @@ void alice_sleep(uint32_t milliseconds) {
     while (nanosleep(&req, &req) != 0 && errno == EINTR) ;
 #endif
 }
+
+#if defined(ALICE_BACKEND_EMSCRIPTEN) && !defined(ALICE_WEB_ASYNC)
+void alice_wait_until_ns(uint64_t time_ns) {
+    (void)time_ns;
+}
+#else
 
 static void alice_cpu_relax(void) {
 #if defined(_WIN32)
@@ -5204,6 +6193,7 @@ void alice_wait_until_ns(uint64_t time_ns) {
         }
     }
 }
+#endif
 
 void alice_wait_until(uint64_t time_ms) {
     alice_wait_until_ns(time_ms > UINT64_MAX / 1000000u ? UINT64_MAX : time_ms * 1000000u);
